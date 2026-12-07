@@ -9,7 +9,7 @@ import { Copy, Repeat, Trash2, X } from 'lucide-react';
  *   • Cancel           — exits selection mode, clears the set
  *   • Repeat next week — bulk-copies every selected session forward by
  *                        7 days (most common rescheduling use-case)
- *   • Copy…            — opens a destination picker (caller renders it)
+ *   • Copy             — puts the sessions on the clipboard, to paste into any week
  *   • Delete           — bulk-deletes after confirm (caller renders)
  *
  * Unpublish + Save to Library from the TrainHeroic screenshot are
@@ -22,7 +22,7 @@ import { Copy, Repeat, Trash2, X } from 'lucide-react';
  *   count           — number selected (rendered as "{n} Sessions selected")
  *   onCancel        — clear selection + exit mode
  *   onRepeat        — copy each selected +7 days
- *   onCopy          — open destination picker
+ *   onCopy          — copy to the clipboard
  *   onDelete        — open confirm modal
  *   disabled        — true while a bulk op is in flight
  */
@@ -69,7 +69,7 @@ export default function BulkActionBar({
         disabled={disabled}
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors disabled:opacity-50 hover:bg-white/10"
         style={{ color: '#fff' }}
-        title="Copy to another day"
+        title="Copy, then paste into any week"
       >
         <Copy size={13} />
         <span className="text-[11px] font-bold hidden sm:inline">Copy</span>

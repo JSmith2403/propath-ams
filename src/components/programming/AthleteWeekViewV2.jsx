@@ -4,7 +4,7 @@ import {
   useDraggable, useDroppable, useSensor, useSensors,
 } from '@dnd-kit/core';
 import {
-  ArrowLeftRight, CheckSquare, ChevronLeft, ChevronRight, Copy,
+  ArrowLeftRight, CheckSquare, ChevronLeft, ChevronRight, ClipboardPaste, Copy,
   MoreVertical, Plus, RotateCcw, Square, StickyNote, Trash2, X,
 } from 'lucide-react';
 import { addDaysISO, parseDate, toISO } from '../../utils/blockHelpers';
@@ -17,13 +17,16 @@ import {
 import {
   movePlannedSession,
   copyPlannedSession,
+  pastePlannedSessions,
+  undoPastedSessions,
   deletePlannedSession,
   bulkDeletePlannedSessions,
-  bulkCopyPlannedSessions,
 } from '../../hooks/usePlannedSessionMutations';
 import ExercisePicker from './programme/builder/ExercisePicker';
 import AddSessionPopover from './AddSessionPopover';
 import BulkActionBar     from './BulkActionBar';
+import { useWeekBoard, setWeekBoard } from '../../hooks/useWeekBoard';
+import { buildSessionClipboard, clipboardLabel, planPaste, planPasteOnDay } from '../../utils/weekClipboard';
 
 // Letter accents for grouped exercises. Soft pastel tints so the
 // letter chip reads as metadata not a primary control. Cycles for >5.
@@ -178,7 +181,7 @@ export default function AthleteWeekViewV2({
   const [toast, setToast] = useState(null); // { kind: 'error'|'info', text }
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3200);
+    const t = setTimeout(() => setToast(null), toast.undo ? 9000 : 3200);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -190,11 +193,6 @@ export default function AthleteWeekViewV2({
   const [selectionMode, setSelectionMode] = useState(false);
   const [selected, setSelected] = useState(() => new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
-  // copyDestPicker !== null → coach is choosing the destination day
-  // for a bulk Copy. Click a day → bulk-copies every selected session
-  // to that day.
-  const [copyDestPicker, setCopyDestPicker] = useState(false);
-
   const toggleSelected = useCallback((id) => {
     setSelected(prev => {
       const next = new Set(prev);
@@ -205,7 +203,6 @@ export default function AthleteWeekViewV2({
   const clearSelection = useCallback(() => {
     setSelected(new Set());
     setSelectionMode(false);
-    setCopyDestPicker(false);
   }, []);
 
   // ── Add Session popover state ──────────────────────────────────
@@ -240,7 +237,7 @@ export default function AthleteWeekViewV2({
   // target is inside a session card, the add-session affordance, or
   // any interactive element so a click-to-toggle still works cleanly.
   const handleGridMouseDown = (e) => {
-    if (!selectionMode || copyDestPicker) return;
+    if (!selectionMode) return;
     if (e.button !== 0) return; // left-click only
     if (e.target.closest('[data-session-card]')) return;
     if (e.target.closest('button')) return;
@@ -354,56 +351,48 @@ export default function AthleteWeekViewV2({
     refresh(); onChanged && onChanged();
   };
 
-  // Repeat = bulk-copy every selected session +7 days. Skipped sources
-  // (e.g. dates that would fall outside the block window) are surfaced
-  // in the toast so the coach knows what didn't copy.
-  const runBulkRepeat = async () => {
-    if (!selected.size) return;
-    setBusy(true);
-    const pairs = [];
-    for (const id of selected) {
-      const src = sessionById.get(id);
-      if (!src?.planned_date) continue;
-      pairs.push({ sourceId: id, targetDateISO: addDaysISO(src.planned_date, 7) });
-    }
-    const res = await bulkCopyPlannedSessions(pairs);
-    setBusy(false);
-    if (!res.ok) {
-      setToast({ kind: 'error', text: res.error?.message || 'Could not repeat.' });
-      return;
-    }
-    const skipped = res.skipped?.length || 0;
-    if (skipped) {
-      setToast({
-        kind: 'info',
-        text: `Repeated ${res.copied}, skipped ${skipped} (outside block window).`,
-      });
-    }
+  // ── Copy & paste ───────────────────────────────────────────────
+  // One clipboard shared with the month view and every athlete: copy here, go to any week, paste.
+  const board = useWeekBoard();
+
+  const copySessions = (ids) => {
+    const clip = buildSessionClipboard(
+      ids.map(id => sessionById.get(id)).filter(Boolean)
+        .map(x => ({ plannedId: x.id, dateISO: x.planned_date, name: x.session_name })),
+      { athleteId: athlete.id, athleteName: athlete.name },
+    );
+    if (!clip) return;
+    setWeekBoard(clip);
     clearSelection();
-    refresh(); onChanged && onChanged();
+    setToast({ kind: 'info', text: `Copied ${clipboardLabel(clip)}. Go to any week and paste.` });
   };
 
-  // Copy = arm destination-pick mode. Next day click bulk-copies
-  // every selected session onto the picked date.
-  const runBulkCopyTo = async (dayISO) => {
-    if (!selected.size) return;
+  const runPaste = async (pairs, doneText) => {
+    if (!pairs.length || busy) return;
     setBusy(true);
-    const pairs = [...selected].map(id => ({ sourceId: id, targetDateISO: dayISO }));
-    const res = await bulkCopyPlannedSessions(pairs);
+    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id });
+    if (!res.ok) await undoPastedSessions(res.created);   // don't leave half a paste behind
     setBusy(false);
-    if (!res.ok) {
-      setToast({ kind: 'error', text: res.error?.message || 'Could not copy.' });
-      return;
-    }
-    const skipped = res.skipped?.length || 0;
-    if (skipped) {
-      setToast({
-        kind: 'info',
-        text: `Copied ${res.copied}, skipped ${skipped} (outside block window).`,
-      });
-    }
-    clearSelection();
     refresh(); onChanged && onChanged();
+    if (!res.ok) { setToast({ kind: 'error', text: res.error?.message || 'Could not paste.' }); return; }
+    setToast({ kind: 'info', text: doneText(res.copied), undo: res.created });
+  };
+
+  const pasteIntoWeek = () => runPaste(planPaste(board, days[0]), n => `Pasted ${n} session${n === 1 ? '' : 's'} into this week.`);
+  const pasteOnDay = (dayISO) => runPaste(planPasteOnDay(board, dayISO), n => `Pasted ${n} session${n === 1 ? '' : 's'}.`);
+
+  const undoPaste = async (created) => {
+    setToast(null);
+    const res = await undoPastedSessions(created);
+    refresh(); onChanged && onChanged();
+    setToast(res.ok ? { kind: 'info', text: 'Paste undone.' } : { kind: 'error', text: res.error?.message || 'Could not undo.' });
+  };
+
+  const runBulkRepeat = async () => {
+    const pairs = [...selected].map(id => sessionById.get(id)).filter(x => x?.planned_date)
+      .map(x => ({ plannedId: x.id, targetDateISO: addDaysISO(x.planned_date, 7) }));
+    clearSelection();
+    await runPaste(pairs, n => `Repeated ${n} session${n === 1 ? '' : 's'} next week.`);
   };
 
   // ── Drag handlers ───────────────────────────────────────────────
@@ -543,10 +532,30 @@ export default function AthleteWeekViewV2({
             <CheckSquare size={11} /> Select
           </button>
         )}
-        {copyDestPicker && (
-          <span className="ml-auto text-[10px] font-semibold" style={{ color: '#A58D69' }}>
-            ← Tap a day to copy {selected.size} session{selected.size === 1 ? '' : 's'} there
-          </span>
+        {!selectionMode && planned.length > 0 && (
+          <button
+            onClick={() => copySessions(planned.map(x => x.id))}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors hover:bg-white"
+            style={{ color: '#6b7280', border: '1px solid #e5e7eb' }}
+          >
+            <Copy size={11} /> Copy week
+          </button>
+        )}
+        {board && !selectionMode && (
+          <div className="ml-auto flex items-center gap-2 min-w-0">
+            <span className="font-semibold truncate" style={{ color: '#2f5f6c' }}>
+              Copied: {clipboardLabel(board)}{board.sourceAthleteId !== athlete.id && board.sourceAthleteName ? ` from ${board.sourceAthleteName}` : ''}
+            </span>
+            <button
+              onClick={pasteIntoWeek}
+              disabled={busy}
+              className="px-2.5 py-0.5 rounded font-bold text-white disabled:opacity-50 whitespace-nowrap"
+              style={{ backgroundColor: '#437E8D' }}
+            >
+              {busy ? 'Pasting…' : 'Paste into this week'}
+            </button>
+            <button onClick={() => setWeekBoard(null)} aria-label="Clear copied sessions" className="text-gray-400 hover:text-gray-700"><X size={13} /></button>
+          </div>
         )}
       </div>
 
@@ -593,7 +602,7 @@ export default function AthleteWeekViewV2({
               })
               .join(' '),
             minHeight: 120,
-            cursor: selectionMode && !copyDestPicker ? 'crosshair' : undefined,
+            cursor: selectionMode ? 'crosshair' : undefined,
             userSelect: marquee ? 'none' : undefined,
           }}
         >
@@ -652,21 +661,15 @@ export default function AthleteWeekViewV2({
                   </div>
                 </div>
 
-                {/* If we're in copy-destination pick mode, the whole
-                    day column acts as a button that bulk-copies the
-                    selection here. We render an overlay so the click
-                    target covers the entire column area. */}
-                {copyDestPicker && (
+                {board && !selectionMode && !activeDrag && (
                   <button
-                    onClick={() => runBulkCopyTo(dayISO)}
-                    className="absolute inset-0 z-10 cursor-copy"
-                    style={{
-                      backgroundColor: 'rgba(165,141,105,0.04)',
-                      border: '2px dashed rgba(165,141,105,0.3)',
-                      borderRadius: 4,
-                    }}
-                    aria-label={`Copy ${selected.size} sessions to ${dayISO}`}
-                  />
+                    onClick={() => pasteOnDay(dayISO)}
+                    disabled={busy}
+                    className="mx-2 mt-1.5 flex items-center justify-center gap-1 px-2 py-1 rounded border text-[10px] font-semibold disabled:opacity-50 hover:bg-white"
+                    style={{ borderColor: '#437E8D', color: '#437E8D', borderStyle: 'dashed' }}
+                  >
+                    <ClipboardPaste size={10} /> Paste here
+                  </button>
                 )}
 
                 {!isEmpty && (
@@ -708,7 +711,7 @@ export default function AthleteWeekViewV2({
                     {/* + button under the existing sessions so the coach
                         can stack a second session on a day that already
                         has one. Hidden in selection mode. */}
-                    {!selectionMode && !copyDestPicker && (
+                    {!selectionMode && (
                       <button
                         onClick={(e) => openAddPopover(dayISO, e.currentTarget)}
                         className="w-full mt-1 flex items-center justify-center gap-1 px-2 py-1 rounded border text-[10px] italic transition-colors hover:border-gold-300 hover:bg-gold-50/40"
@@ -729,7 +732,7 @@ export default function AthleteWeekViewV2({
                       >
                         Drop here →
                       </div>
-                    ) : !selectionMode && !copyDestPicker ? (
+                    ) : !selectionMode ? (
                       <button
                         onClick={(e) => openAddPopover(dayISO, e.currentTarget)}
                         className="text-[10px] italic select-none transition-opacity opacity-40 hover:opacity-100"
@@ -793,7 +796,7 @@ export default function AthleteWeekViewV2({
         disabled={busy}
         onCancel={clearSelection}
         onRepeat={runBulkRepeat}
-        onCopy={() => setCopyDestPicker(true)}
+        onCopy={() => copySessions([...selected])}
         onDelete={() => setConfirmBulkDelete(true)}
       />
 
@@ -915,7 +918,7 @@ export default function AthleteWeekViewV2({
             border: `1px solid ${toast.kind === 'error' ? '#fecaca' : '#a5f3fc'}`,
           }}
         >
-          <span className="flex-1">{toast.text}</span>
+          <span className="flex-1">{toast.text}{toast.undo && <button onClick={() => undoPaste(toast.undo)} className="ml-3 underline font-bold">Undo</button>}</span>
           <button onClick={() => setToast(null)} className="opacity-60 hover:opacity-100">
             <X size={12} />
           </button>

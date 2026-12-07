@@ -10,7 +10,7 @@ import {
   pastePlannedSessions, undoPastedSessions, clearPlannedInRange,
 } from '../../hooks/usePlannedSessionMutations';
 import { useWeekBoard, setWeekBoard } from '../../hooks/useWeekBoard';
-import { buildWeekClipboard, planPaste, pasteSpan } from '../../utils/weekClipboard';
+import { buildWeekClipboard, buildSessionClipboard, clipboardLabel, planPaste, planPasteOnDay, pasteSpan } from '../../utils/weekClipboard';
 import EventModal from './EventModal';
 import WeekTextImportModal from './WeekTextImportModal';
 import BlockList        from './blocks/BlockList';
@@ -128,9 +128,6 @@ export default function ProgrammeView({
     if (initialFocus.viewDate) setViewDate(new Date(initialFocus.viewDate));
   }
 
-  // ── Copy/paste clipboard for planned sessions ────────────────────────────
-  const [clipboard, setClipboard] = useState(null); // { plannedId, name } | null
-
   // Bumped after anything that rewrites the programme (builder save) so
   // the Week view — which owns its own fetch — reloads too.
   const [programmeVersion, setProgrammeVersion] = useState(0);
@@ -148,17 +145,6 @@ export default function ProgrammeView({
     }
     refreshPlanned();
     showToast(`Deleted '${target.event_name}'`);
-  };
-
-  const handlePaste = async (targetISO) => {
-    if (!clipboard) return;
-    const res = await copyPlannedSession(clipboard.plannedId, targetISO);
-    if (!res.ok) {
-      showToast(`Couldn't paste. ${res.error?.message || ''}`.trim(), 'error');
-      return;
-    }
-    refreshPlanned();
-    showToast(`Pasted '${clipboard.name}'`);
   };
 
   // ── Week board: copy a run of weeks, paste them anywhere ─────────────────
@@ -212,6 +198,29 @@ export default function ProgrammeView({
     else runPasteWeeks(mondayISO, 'add');
   };
 
+  // Single session copied from its pill, or a paste dropped on one day of the month view.
+  const handleCopySession = (event) => {
+    setWeekBoard(buildSessionClipboard(
+      [{ plannedId: event._planned_id, dateISO: event.start_date, name: event.event_name }],
+      { athleteId: athlete.id, athleteName: athlete.name },
+    ));
+    setLastPaste(null);
+  };
+
+  const handlePaste = async (targetISO) => {
+    if (!board || pasting) return;
+    setPasting(true);
+    const pairs = planPasteOnDay(board, targetISO);
+    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id });
+    if (!res.ok) await undoPastedSessions(res.created);
+    setPasting(false);
+    refreshPlanned();
+    setProgrammeVersion(v => v + 1);
+    if (!res.ok) { showToast(`Couldn't paste. ${res.error?.message || ''}`.trim(), 'error'); return; }
+    const dates = pairs.map(x => x.targetDateISO).sort();
+    setLastPaste({ created: res.created, copied: res.copied, span: { startISO: dates[0], endISO: dates[dates.length - 1] }, canUndo: true });
+  };
+
   const handleUndoPaste = async () => {
     const last = lastPaste;
     if (!last) return;
@@ -241,12 +250,12 @@ export default function ProgrammeView({
       ) : (
         <>
           <span className="font-semibold" style={{ color: '#2f5f6c' }}>
-            Board: {board.weeks} week{board.weeks === 1 ? '' : 's'} · {board.items.length} session{board.items.length === 1 ? '' : 's'}
+            Copied: {clipboardLabel(board)}
             {board.sourceAthleteName ? ` · from ${board.sourceAthleteName}` : ''}
           </span>
-          <span className="text-gray-500 hidden md:inline">Tap the clipboard beside any week to paste starting there</span>
+          <span className="text-gray-500 hidden md:inline">Move to any month, then tap the clipboard beside a week, or choose Paste on a day</span>
           <div className="flex-1" />
-          <button onClick={() => setWeekBoard(null)} className="font-semibold text-gray-500 hover:text-gray-800">Clear board</button>
+          <button onClick={() => setWeekBoard(null)} className="font-semibold text-gray-500 hover:text-gray-800">Clear</button>
         </>
       )}
     </div>
@@ -655,7 +664,7 @@ export default function ProgrammeView({
           renderDayHover={canEdit ? (iso, helpers) => (
             <DayQuickAddMenu
               dateISO={iso}
-              clipboard={clipboard}
+              clipboard={board ? { name: board.items.length === 1 ? board.items[0].name : clipboardLabel(board) } : null}
               onPlanSession={(d) => createFreeFormAndOpen(d)}
               onPlanWeek={(d) => createFreeFormAndOpen(d, { weekMode: true })}
               onPlanBlock={(d) => openBlockAdd(d)}
@@ -664,7 +673,7 @@ export default function ProgrammeView({
               release={helpers.release}
             />
           ) : null}
-          onCopyPlanned={canEdit ? (event) => setClipboard({ plannedId: event._planned_id, name: event.event_name }) : null}
+          onCopyPlanned={canEdit ? handleCopySession : null}
           onDeletePlanned={canEdit ? (event) => setConfirmDeleteSession(event) : null}
           weekTools={canEdit ? { board, slot: boardSlot, onCopyWeeks: handleCopyWeeks, onPasteWeeks: handlePasteWeeks } : null}
         />
@@ -812,21 +821,6 @@ export default function ProgrammeView({
           onConfirm={handleConfirmRemoveWeek}
           onCancel={() => setRemoveWeekTarget(null)}
         />
-      )}
-
-      {/* Copy/paste clipboard indicator — bottom-left so it never
-          collides with the toast (bottom-right). Stays active across
-          multiple pastes; only clears on Cancel. */}
-      {clipboard && (
-        <div
-          className="fixed bottom-6 left-6 flex items-center gap-3 px-4 py-2.5 rounded-lg text-xs font-semibold text-white shadow-lg z-[90]"
-          style={{ backgroundColor: '#1C1C1C' }}
-        >
-          <span>Copied &lsquo;{clipboard.name}&rsquo; — hover a day and choose Paste</span>
-          <button onClick={() => setClipboard(null)} className="underline opacity-80 hover:opacity-100">
-            Cancel
-          </button>
-        </div>
       )}
 
       {/* Toast — bottom-right of the viewport */}

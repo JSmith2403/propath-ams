@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { weekMondays, buildWeekClipboard, planPaste, pasteSpan } from './weekClipboard';
+import { weekMondays, buildWeekClipboard, planPaste, pasteSpan, buildSessionClipboard, planPasteOnDay, clipboardLabel } from './weekClipboard';
 
 const ev = (id, date, name = 'S') => ({ is_planned: true, _planned_id: id, start_date: date, event_name: name });
 
@@ -46,4 +46,23 @@ describe('planPaste', () => {
   it('crosses month and year boundaries', () => {
     expect(planPaste(clip, '2026-12-28').map(p => p.targetDateISO)).toEqual(['2026-12-28', '2026-12-31', '2027-01-05']);
   });
+});
+
+describe('buildSessionClipboard', () => {
+  const clip = buildSessionClipboard([
+    { plannedId: 'b', dateISO: '2026-12-11', name: 'B' },
+    { plannedId: 'a', dateISO: '2026-12-09', name: 'A' },
+  ], { athleteId: 'x', athleteName: 'Maha' });
+  it('keeps weekdays when pasted into any week', () => {
+    expect(planPaste(clip, '2027-01-07').map(x => x.targetDateISO)).toEqual(['2027-01-06', '2027-01-08']);
+    expect(clip.weeks).toBe(1);
+  });
+  it('starts on the chosen day and keeps the spacing', () => {
+    expect(planPasteOnDay(clip, '2026-12-21').map(x => x.targetDateISO)).toEqual(['2026-12-21', '2026-12-23']);
+  });
+  it('labels itself', () => {
+    expect(clipboardLabel(clip)).toBe('2 sessions');
+    expect(clipboardLabel(buildSessionClipboard([{ plannedId: 'a', dateISO: '2026-12-09', name: 'Lower' }]))).toBe("'Lower'");
+  });
+  it('is nothing for no sessions', () => { expect(buildSessionClipboard([])).toBeNull(); });
 });

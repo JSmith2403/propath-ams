@@ -40,7 +40,8 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
     () => placeOnDates(parsed, monday, fallback).map((d, i) => ({ ...d, date: dateOverride[i] || d.date })),
     [parsed, monday, fallback, dateOverride],
   );
-  const hasUndated = placed.some(d => d.weekday == null);
+  const needsDate = placed.length === 1 && placed[0].weekday == null;
+  const spread = placed.length > 1 && placed.some(d => d.weekday == null);
   const exerciseCount = placed.reduce((n, d) => n + d.exercises.length, 0);
 
   // Reset manual date moves when the text itself changes shape.
@@ -99,7 +100,7 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
           <div>
             <h2 className="text-lg font-bold text-gray-900">Add training from text</h2>
             <p className="text-xs text-gray-500 mt-0.5">
-              For {athlete.name}. Paste one day, a week with day headings (Monday, Wednesday…), or several weeks with “Week 1”, “Week 2” headings.
+              For {athlete.name}. Paste one session, or several under headings (Session 1, Session 2… or Monday, Wednesday…). Add “Week 1”, “Week 2” for more than one week.
             </p>
           </div>
           <button onClick={onClose} aria-label="Close" className="p-1.5 rounded hover:bg-gray-100"><X size={16} /></button>
@@ -143,7 +144,7 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
                   <input type="date" value={monday} onChange={e => e.target.value && setMonday(mondayOfISO(e.target.value))}
                     className="mt-1 block rounded-lg border border-gray-300 px-3 py-1.5 text-sm" />
                 </label>
-                {hasUndated && (
+                {needsDate && (
                   <label className="block">
                     <span className="text-xs font-semibold text-gray-600">Date for the session (no day in the text)</span>
                     <input type="date" value={fallback} onChange={e => e.target.value && setFallback(e.target.value)}
@@ -152,8 +153,10 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
                 )}
               </div>
 
+              {spread && <p className="text-xs text-gray-600">Sessions with no day named are spread through the week. Change any date below.</p>}
+
               {parsed.unreadLines > 0 && (
-                <p className="text-xs text-amber-700 flex items-center gap-1.5"><AlertTriangle size={13} /> {parsed.unreadLines} line{parsed.unreadLines === 1 ? '' : 's'} had no sets and reps, so {parsed.unreadLines === 1 ? 'it is' : 'they are'} kept as a note on that day.</p>
+                <p className="text-xs text-amber-700 flex items-center gap-1.5"><AlertTriangle size={13} /> {parsed.unreadLines} line{parsed.unreadLines === 1 ? ' reads' : 's read'} like an instruction, so {parsed.unreadLines === 1 ? 'it is' : 'they are'} kept as a note on that session.</p>
               )}
 
               {placed.length > 0 && (
@@ -162,7 +165,7 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
                   {placed.map((d, i) => (
                     <div key={i} className="rounded-xl border border-gray-200 p-3">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1.5">
-                        <span className="text-sm font-bold text-gray-900">{d.weekday != null ? WEEKDAY_NAMES[d.weekday] : 'Session'}{d.label ? ` · ${d.label}` : ''}</span>
+                        <span className="text-sm font-bold text-gray-900">{d.weekday != null ? [WEEKDAY_NAMES[d.weekday], d.label].filter(Boolean).join(' · ') : d.label || 'Session'}</span>
                         <input type="date" value={d.date} aria-label="Date for this session"
                           onChange={e => e.target.value && setDateOverride(o => ({ ...o, [i]: e.target.value }))}
                           className="rounded-md border border-gray-300 px-2 py-0.5 text-xs" />
@@ -175,7 +178,7 @@ export default function WeekTextImportModal({ athlete, defaultDateISO, onClose, 
                           return (
                             <li key={j} className="flex flex-wrap gap-x-2">
                               <span className="font-medium">{e.name}</span>
-                              <span className="text-gray-500">{e.sets} × {e.reps}{e.note ? `, ${e.note}` : ''}</span>
+                              <span className="text-gray-500">{e.sets ? `${e.sets} × ${e.reps}` : 'no sets or reps given'}{e.note ? `, ${e.note}` : ''}</span>
                               <span className={m ? 'text-gray-400' : 'text-amber-700'}>
                                 {m ? (m.score >= 0.999 ? '' : `→ ${m.exercise.name}`) : '(new exercise, will be added to the library)'}
                               </span>

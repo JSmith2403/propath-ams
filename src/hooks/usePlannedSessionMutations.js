@@ -61,7 +61,7 @@ async function fetchBlockWindow(blockId) {
 export async function movePlannedSession(plannedId, newDateISO) {
   const { data: row, error: e1 } = await supabase
     .from('planned_sessions')
-    .select('block_id, planned_date')
+    .select('athlete_id, block_id, planned_date, status')
     .eq('id', plannedId)
     .single();
   if (e1) return { ok: false, error: e1 };
@@ -71,7 +71,12 @@ export async function movePlannedSession(plannedId, newDateISO) {
   if (!win.ok) return win;
   const week = weekNumberWithin(win.start, win.end, newDateISO);
   if (week == null) {
-    return { ok: false, error: new Error('That date is outside this block.') };
+    // Another week altogether: carry the session across, then take the original away.
+    // Completed or missed sessions hold the athlete's record, so those stay where they happened.
+    if (row.status !== 'planned') return { ok: false, error: new Error('This session has already been logged, so it can\'t move. Copy it instead.') };
+    const res = await pastePlannedSessions({ pairs: [{ plannedId, targetDateISO: newDateISO }], targetAthleteId: row.athlete_id });
+    if (!res.ok) { await undoPastedSessions(res.created); return res; }
+    return deletePlannedSession(plannedId);
   }
 
   const { error } = await supabase
@@ -124,120 +129,13 @@ export async function findOrCreateFreeFormBlock(athleteId, dateISO) {
   return { ok: true, block: created, created: true };
 }
 
-/**
- * Duplicate a block_session (+ its exercises + week-1 prescriptions —
- * the only week that exists in a 1-week FreeForm target) into another
- * block, returning the new block_session's id.
- */
-async function cloneBlockSessionInto(sourceBlockSessionId, targetBlockId) {
-  const { data: srcSession, error: e1 } = await supabase
-    .from('block_sessions')
-    .select('session_name, coach_notes')
-    .eq('id', sourceBlockSessionId)
-    .single();
-  if (e1) return { ok: false, error: e1 };
-
-  const { data: lastOrderRow } = await supabase
-    .from('block_sessions')
-    .select('session_order')
-    .eq('block_id', targetBlockId)
-    .order('session_order', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  const { data: newSession, error: e2 } = await supabase
-    .from('block_sessions')
-    .insert({
-      block_id: targetBlockId,
-      session_name: srcSession.session_name,
-      session_order: (lastOrderRow?.session_order ?? -1) + 1,
-      coach_notes: srcSession.coach_notes,
-    })
-    .select()
-    .single();
-  if (e2) return { ok: false, error: e2 };
-
-  const { data: srcExercises, error: e3 } = await supabase
-    .from('session_exercises')
-    .select('id, exercise_id, display_order, group_label, group_colour, prescription_type, notes, is_warm_up')
-    .eq('block_session_id', sourceBlockSessionId)
-    .order('display_order', { ascending: true });
-  if (e3) return { ok: false, error: e3 };
-
-  if (srcExercises?.length) {
-    const { data: newExercises, error: e4 } = await supabase
-      .from('session_exercises')
-      .insert(srcExercises.map(({ id: _id, ...rest }) => ({ ...rest, block_session_id: newSession.id })))
-      .select();
-    if (e4) return { ok: false, error: e4 };
-
-    const oldToNewId = new Map(srcExercises.map((ex, i) => [ex.id, newExercises[i].id]));
-    const { data: srcPrescriptions } = await supabase
-      .from('exercise_week_prescriptions')
-      .select('session_exercise_id, sets, reps, target_value, rest_seconds')
-      .in('session_exercise_id', srcExercises.map(ex => ex.id))
-      .eq('week_number', 1);
-
-    const prescriptionRows = (srcPrescriptions || [])
-      .filter(p => oldToNewId.has(p.session_exercise_id))
-      .map(p => ({
-        session_exercise_id: oldToNewId.get(p.session_exercise_id),
-        week_number: 1,
-        sets: p.sets,
-        reps: p.reps,
-        target_value: p.target_value,
-        rest_seconds: p.rest_seconds,
-      }));
-    if (prescriptionRows.length) {
-      await supabase.from('exercise_week_prescriptions').insert(prescriptionRows);
-    }
-  }
-
-  return { ok: true, blockSessionId: newSession.id };
-}
-
+/** Copy one planned session onto any date (same athlete). */
 export async function copyPlannedSession(plannedId, newDateISO) {
-  const { data: src, error: e1 } = await supabase
-    .from('planned_sessions')
-    .select('athlete_id, block_id, block_session_id')
-    .eq('id', plannedId)
-    .single();
-  if (e1) return { ok: false, error: e1 };
-
-  const win = await fetchBlockWindow(src.block_id);
-  if (!win.ok) return win;
-  let week = weekNumberWithin(win.start, win.end, newDateISO);
-
-  let targetBlockId = src.block_id;
-  let targetBlockSessionId = src.block_session_id;
-
-  // Target date falls outside the source block's window — paste it
-  // into whatever block already covers that week, or spin up a
-  // lightweight FreeForm one, cloning the session's content across.
-  if (week == null) {
-    const target = await findOrCreateFreeFormBlock(src.athlete_id, newDateISO);
-    if (!target.ok) return target;
-    week = weekNumberWithin(target.block.start_date, target.block.end_date, newDateISO);
-    const cloned = await cloneBlockSessionInto(src.block_session_id, target.block.id);
-    if (!cloned.ok) return cloned;
-    targetBlockId = target.block.id;
-    targetBlockSessionId = cloned.blockSessionId;
-  }
-
-  const { data, error } = await supabase
-    .from('planned_sessions')
-    .insert({
-      athlete_id:       src.athlete_id,
-      block_id:         targetBlockId,
-      block_session_id: targetBlockSessionId,
-      week_number:      week,
-      planned_date:     newDateISO,
-      status:           'planned',
-    })
-    .select()
-    .single();
+  const { data: src, error } = await supabase.from('planned_sessions').select('athlete_id').eq('id', plannedId).single();
   if (error) return { ok: false, error };
-  return { ok: true, data };
+  const res = await pastePlannedSessions({ pairs: [{ plannedId, targetDateISO: newDateISO }], targetAthleteId: src.athlete_id });
+  if (!res.ok) await undoPastedSessions(res.created);
+  return res;
 }
 
 export async function deletePlannedSession(plannedId) {
@@ -291,69 +189,6 @@ export async function bulkDeletePlannedSessions(plannedIds) {
     .in('id', plannedIds);
   if (error) return { ok: false, error };
   return { ok: true, deleted: plannedIds.length };
-}
-
-/**
- * Bulk copy planned sessions onto new dates. Used by the multi-select
- * "Copy" / "Repeat" actions. Each source row is re-inserted with a
- * fresh id at the supplied target date, week_number recalculated.
- *
- * Pass an array of { sourceId, targetDateISO } pairs. Mixed-block
- * sources are fine — each row resolves its own block window.
- */
-export async function bulkCopyPlannedSessions(pairs) {
-  if (!pairs?.length) return { ok: true, copied: 0 };
-
-  // Pull each source row's parent info in one round-trip
-  const ids = pairs.map(p => p.sourceId);
-  const { data: srcRows, error: e1 } = await supabase
-    .from('planned_sessions')
-    .select('id, athlete_id, block_id, block_session_id')
-    .in('id', ids);
-  if (e1) return { ok: false, error: e1 };
-  const srcById = new Map(srcRows.map(r => [r.id, r]));
-
-  // Resolve every distinct block's window in one call
-  const blockIds = [...new Set(srcRows.map(r => r.block_id))];
-  const { data: blocks, error: e2 } = await supabase
-    .from('training_blocks')
-    .select('id, start_date, end_date')
-    .in('id', blockIds);
-  if (e2) return { ok: false, error: e2 };
-  const blockById = new Map(blocks.map(b => [b.id, b]));
-
-  // Build the insert payload, skipping any pair whose date sits
-  // outside its block window (surface this in the result so the
-  // caller can show a "couldn't copy N — out of block window" hint).
-  const insertRows = [];
-  const skipped    = [];
-  for (const { sourceId, targetDateISO } of pairs) {
-    const src = srcById.get(sourceId);
-    if (!src) { skipped.push({ sourceId, reason: 'source not found' }); continue; }
-    const blk = blockById.get(src.block_id);
-    if (!blk) { skipped.push({ sourceId, reason: 'block missing' }); continue; }
-    const week = weekNumberWithin(blk.start_date, blk.end_date, targetDateISO);
-    if (week == null) { skipped.push({ sourceId, reason: 'outside block window' }); continue; }
-    insertRows.push({
-      athlete_id:       src.athlete_id,
-      block_id:         src.block_id,
-      block_session_id: src.block_session_id,
-      week_number:      week,
-      planned_date:     targetDateISO,
-      status:           'planned',
-    });
-  }
-
-  if (!insertRows.length) {
-    return { ok: false, error: new Error('Nothing to copy — all targets outside block windows.'), skipped };
-  }
-
-  const { data, error } = await supabase
-    .from('planned_sessions')
-    .insert(insertRows)
-    .select();
-  if (error) return { ok: false, error, skipped };
-  return { ok: true, copied: data?.length || 0, skipped };
 }
 
 /**
@@ -532,6 +367,18 @@ async function copyWeekPrescriptions(exMap, sourceWeek, targetWeek) {
   return insErr ? { ok: false, error: insErr } : { ok: true };
 }
 
+async function fillWeekPrescriptions(blockSessionId, sourceWeek, targetWeek) {
+  if (sourceWeek === targetWeek) return { ok: true };
+  const { data: exs, error } = await supabase.from('session_exercises').select('id').eq('block_session_id', blockSessionId);
+  if (error) return { ok: false, error };
+  if (!exs?.length) return { ok: true };
+  const { data: have, error: e2 } = await supabase.from('exercise_week_prescriptions').select('session_exercise_id')
+    .in('session_exercise_id', exs.map(x => x.id)).eq('week_number', targetWeek);
+  if (e2) return { ok: false, error: e2 };
+  const done = new Set((have || []).map(r => r.session_exercise_id));
+  return copyWeekPrescriptions(new Map(exs.filter(x => !done.has(x.id)).map(x => [x.id, x.id])), sourceWeek, targetWeek);
+}
+
 /**
  * Paste planned sessions onto an athlete (the same one or another).
  *
@@ -577,6 +424,13 @@ export async function pastePlannedSessions({ pairs, targetAthleteId }) {
     if (reuseWeek != null) {
       rows.push({ athlete_id: targetAthleteId, block_id: src.block_id, block_session_id: src.block_session_id,
         week_number: reuseWeek, planned_date: targetDateISO, status: 'planned' });
+      // A week of the block with no sets and reps yet takes them from the week that was copied.
+      const wk = `${src.block_session_id}|${reuseWeek}`;
+      if (!weeksDone.has(wk)) {
+        weeksDone.add(wk);
+        const f = await fillWeekPrescriptions(src.block_session_id, src.week_number, reuseWeek);
+        if (!f.ok) return { ok: false, error: f.error, created };
+      }
       reused++;
       continue;
     }

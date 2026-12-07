@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseExerciseLine, parseWeekText, placeOnDates } from './weekProgrammeText';
+import { parseExerciseLine, parseWeekText, placeOnDates, splitSessionBlocks } from './weekProgrammeText';
 
 const WEEK = `Monday
    * Hang Clean – 4 x 3
@@ -80,5 +80,41 @@ describe('placeOnDates', () => {
     const multi = placeOnDates(parseWeekText('Week 1\nMonday\nSquat 3 x 5\nWeek 2\nMonday\nSquat 3 x 6'), '2026-11-09', null);
     expect(multi.map(p => p.date)).toEqual(['2026-11-09', '2026-11-16']);
     expect(placeOnDates(parseWeekText('Squat 3 x 5'), '2026-11-09', '2026-11-12')[0].date).toBe('2026-11-12');
+  });
+});
+
+describe('session headings', () => {
+  const THREE = 'Session 1 \nBack Squat\n\nSession 2\nFront Squat\n\nSession 3\nBench Press ';
+  it('reads three sessions, each with its exercise', () => {
+    const p = parseWeekText(THREE);
+    expect(p.weeks[0].days.map(d => [d.label, d.exercises.map(e => e.name)])).toEqual([
+      ['Session 1', ['Back Squat']], ['Session 2', ['Front Squat']], ['Session 3', ['Bench Press']],
+    ]);
+    expect(p.unreadLines).toBe(0);
+  });
+  it('spreads sessions with no day through the week', () => {
+    expect(placeOnDates(parseWeekText(THREE), '2026-12-07', '2026-12-08').map(x => x.date)).toEqual(['2026-12-07', '2026-12-09', '2026-12-11']);
+  });
+  it('splits the text into one chunk per session', () => {
+    expect(splitSessionBlocks(THREE)).toEqual([
+      { title: 'Session 1', body: 'Back Squat' }, { title: 'Session 2', body: 'Front Squat' }, { title: 'Session 3', body: 'Bench Press' },
+    ]);
+    expect(splitSessionBlocks('Back Squat 3 x 5')).toEqual([]);
+  });
+  it('copes with markdown, a day beside the heading, and two sessions on one day', () => {
+    const p = parseWeekText('**Session 1 – Lower (Tuesday)**\nSquat 3 x 5\n## Day B:\nBench 3 x 5');
+    expect(p.weeks[0].days.map(d => [d.weekday, d.label])).toEqual([[1, 'Session 1 – Lower'], [null, 'Day B']]);
+    const am = parseWeekText('Monday\nSession 1\nSquat 3 x 5\nSession 2\nBench 3 x 5\nWednesday\nSession 3\nRow 3 x 8');
+    expect(am.weeks).toHaveLength(1);
+    expect(am.weeks[0].days.map(d => d.weekday)).toEqual([0, 0, 2]);
+  });
+  it('starts a new week when the numbering starts again', () => {
+    const p = parseWeekText('Session 1\nSquat 3 x 5\nSession 2\nBench 3 x 5\nSession 1\nSquat 3 x 6');
+    expect(p.weeks.map(w => w.days.length)).toEqual([2, 1]);
+  });
+  it('keeps instructions as notes', () => {
+    const p = parseWeekText('Session 1\nWarm up as normal\nBack Squat');
+    expect(p.weeks[0].days[0].notes).toEqual(['Warm up as normal']);
+    expect(p.weeks[0].days[0].exercises).toHaveLength(1);
   });
 });

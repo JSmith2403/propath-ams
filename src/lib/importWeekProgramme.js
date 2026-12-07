@@ -60,7 +60,7 @@ export async function importPlannedDays({ athleteId, days }) {
         .insert({ block_session_id: bs.id, name: 'Main', display_order: 0, is_warm_up: false }).select().single();
       if (secErr) throw secErr;
 
-      const { data: exs, error: exErr } = await supabase.from('session_exercises').insert(
+      const { data: exs, error: exErr } = !day.exercises.length ? { data: [] } : await supabase.from('session_exercises').insert(
         day.exercises.map((e, i) => ({
           block_session_id: bs.id, section_id: sec.id, exercise_id: e.exercise_id, display_order: i,
           prescription_type: 'reps_only', notes: e.note || null, is_warm_up: false,
@@ -71,11 +71,12 @@ export async function importPlannedDays({ athleteId, days }) {
       // The same sets and reps for every week the block runs, so the session reads the same wherever it is viewed.
       const rx = [];
       exs.forEach((row, i) => {
+        if (!day.exercises[i].sets) return;      // written without sets and reps: left blank for the coach to fill
         for (let w = 1; w <= weeks; w += 1) {
           rx.push({ session_exercise_id: row.id, week_number: w, sets: day.exercises[i].sets, reps: day.exercises[i].reps, target_value: '', rest_seconds: null });
         }
       });
-      const { error: rxErr } = await supabase.from('exercise_week_prescriptions').insert(rx);
+      const { error: rxErr } = rx.length ? await supabase.from('exercise_week_prescriptions').insert(rx) : {};
       if (rxErr) throw rxErr;
 
       const planned = await createPlannedSession({ athleteId, blockId: block.id, blockSessionId: bs.id, plannedDateISO: day.date });

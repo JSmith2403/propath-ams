@@ -298,7 +298,7 @@ export default function BlockBuilderModal({
   // parse. Sections match by name (case-insensitive) onto ones already
   // in the session; anything unmatched gets created. Superset labels are
   // scoped per import batch, resolved to real uuids here.
-  const commitImportedItems = (idx, { sections: importedSections }) => mutateSession(idx, s => {
+  const withImported = (s, importedSections) => {
     let nextSections = s.sections.map(sec => ({ ...sec, exercises: [...sec.exercises] }));
     for (const importedSec of importedSections) {
       let target = nextSections.find(sec => sec.name.toLowerCase() === importedSec.name.toLowerCase());
@@ -345,7 +345,25 @@ export default function BlockBuilderModal({
       nextSections = nextSections.map(sec => (sec.tempId === merged.tempId ? merged : sec));
     }
     return { ...s, sections: nextSections };
-  });
+  };
+
+  const commitImportedItems = (idx, { sections, sessions }) => {
+    if (!sessions) { mutateSession(idx, s => withImported(s, sections)); return; }
+    // Several sessions in one paste: the first fills the open session if it's still empty, the rest are added.
+    setDraft(d => {
+      const next = [...d.sessions];
+      const open = next[idx];
+      let queue = sessions;
+      if (open && !open.sections.some(sec => sec.exercises.length)) {
+        next[idx] = withImported({ ...open, name: sessions[0].name, sections: [] }, sessions[0].sections);
+        queue = sessions.slice(1);
+      }
+      for (const imported of queue) {
+        next.push(withImported({ ...defaultSession(next.length), name: imported.name, sections: [] }, imported.sections));
+      }
+      return { ...d, sessions: next };
+    });
+  };
 
   const updateExercise = (idx, sectionId, exerciseId, patch) => mutateSession(idx, s => ({
     ...s,

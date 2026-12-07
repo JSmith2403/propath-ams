@@ -1,3 +1,4 @@
+import { splitSessionBlocks } from '../../../../utils/weekProgrammeText';
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ImagePlus, Loader2, Sparkles, Type, Upload, X } from 'lucide-react';
 import { supabase } from '../../../../lib/supabase';
@@ -117,89 +118,104 @@ export default function ImportProgrammePanel({
     setResult(null);
     try {
       const headers = await authHeaders();
-      const res = await fetch('/api/programme/parse', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ mode: 'parse', text: trimmed }),
-      });
-      const json = await res.json();
-      if (!json.ok) throw new Error(json.error || 'Could not parse that text.');
-
-      const items = json.items || [];
-      const hasSectionHeaders = items.some(it => it.type === 'section');
-
-      const sections = [];
-      let current = null;
-      const ensureSection = (name) => {
-        let sec = sections.find(s => s.name.toLowerCase() === name.toLowerCase());
-        if (!sec) { sec = { name, steps: [] }; sections.push(sec); }
-        current = sec;
-        return sec;
-      };
-
-      if (!hasSectionHeaders) {
-        const name = targetSection === '__new__' ? (newSectionName.trim() || 'Imported') : targetSection;
-        ensureSection(name);
-      }
-
-      const withKeys = resolveSupersetKeys(items.filter(it => it.type === 'exercise'));
-      let keyIdx = 0;
       let addedCount = 0;
       let fuzzyCount = 0;
+      const madeHere = new Map();   // exercises added to the library during this import, by name
 
-      for (const raw of items) {
-        if (raw.type === 'section') { ensureSection(raw.name); continue; }
-        if (!current) ensureSection('Imported');
-
-        if (raw.type === 'note') {
-          current.steps.push({ kind: 'note', content: raw.name });
-          continue;
-        }
-
-        const withKey = withKeys[keyIdx++];
-        const match = findBestExerciseMatch(raw.name, library);
-        let exerciseId, category, bilateralUnilateral;
-
-        if (match) {
-          exerciseId = match.exercise.id;
-          category = match.exercise.category;
-          bilateralUnilateral = match.exercise.bilateral_unilateral;
-          if (match.score < 0.999) fuzzyCount++;
-        } else {
-          const { data: created, error } = await supabase
-            .from('exercise_library')
-            .insert({
-              name: raw.name,
-              category: raw.category || 'accessory',
-              bilateral_unilateral: raw.bilateral_unilateral || 'bilateral',
-            })
-            .select('id, category, bilateral_unilateral')
-            .single();
-          if (error) throw new Error(`Could not create "${raw.name}": ${error.message}`);
-          exerciseId = created.id;
-          category = created.category;
-          bilateralUnilateral = created.bilateral_unilateral;
-        }
-
-        current.steps.push({
-          kind: 'exercise',
-          exercise_id: exerciseId,
-          exercise_name: raw.name,
-          category,
-          bilateral_unilateral: bilateralUnilateral,
-          prescription_type: raw.prescription_type || 'reps_only',
-          notes: raw.notes || '',
-          sets: raw.sets || 1,
-          reps: raw.reps || '',
-          target_value: raw.target_value || '',
-          superset_key: withKey?.superset_key || null,
+      // One chunk of text → the sections of one session.
+      const readSession = async (chunk, defaultSection) => {
+        const res = await fetch('/api/programme/parse', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ mode: 'parse', text: chunk }),
         });
-        addedCount++;
-      }
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || 'Could not parse that text.');
 
-      onCommit({ sections, stats: { addedCount, fuzzyCount } });
+        const items = json.items || [];
+        const hasSectionHeaders = items.some(it => it.type === 'section');
+
+        const sections = [];
+        let current = null;
+        const ensureSection = (name) => {
+          let sec = sections.find(s => s.name.toLowerCase() === name.toLowerCase());
+          if (!sec) { sec = { name, steps: [] }; sections.push(sec); }
+          current = sec;
+          return sec;
+        };
+
+        if (!hasSectionHeaders) ensureSection(defaultSection);
+
+        const withKeys = resolveSupersetKeys(items.filter(it => it.type === 'exercise'));
+        let keyIdx = 0;
+
+        for (const raw of items) {
+          if (raw.type === 'section') { ensureSection(raw.name); continue; }
+          if (!current) ensureSection('Imported');
+
+          if (raw.type === 'note') {
+            current.steps.push({ kind: 'note', content: raw.name });
+            continue;
+          }
+
+          const withKey = withKeys[keyIdx++];
+          const match = findBestExerciseMatch(raw.name, library);
+          let exerciseId, category, bilateralUnilateral;
+          const made = madeHere.get(raw.name.toLowerCase());
+
+          if (match) {
+            exerciseId = match.exercise.id;
+            category = match.exercise.category;
+            bilateralUnilateral = match.exercise.bilateral_unilateral;
+            if (match.score < 0.999) fuzzyCount++;
+          } else if (made) {
+            ({ id: exerciseId, category, bilateral_unilateral: bilateralUnilateral } = made);
+          } else {
+            const { data: created, error } = await supabase
+              .from('exercise_library')
+              .insert({
+                name: raw.name,
+                category: raw.category || 'accessory',
+                bilateral_unilateral: raw.bilateral_unilateral || 'bilateral',
+              })
+              .select('id, category, bilateral_unilateral')
+              .single();
+            if (error) throw new Error(`Could not create "${raw.name}": ${error.message}`);
+            madeHere.set(raw.name.toLowerCase(), created);
+            exerciseId = created.id;
+            category = created.category;
+            bilateralUnilateral = created.bilateral_unilateral;
+          }
+
+          current.steps.push({
+            kind: 'exercise',
+            exercise_id: exerciseId,
+            exercise_name: raw.name,
+            category,
+            bilateral_unilateral: bilateralUnilateral,
+            prescription_type: raw.prescription_type || 'reps_only',
+            notes: raw.notes || '',
+            sets: raw.sets || 1,
+            reps: raw.reps || '',
+            target_value: raw.target_value || '',
+            superset_key: withKey?.superset_key || null,
+          });
+          addedCount++;
+        }
+        return sections;
+      };
+
+      const blocks = splitSessionBlocks(trimmed);
+      if (blocks.length >= 2) {
+        const sessions = [];
+        for (const b of blocks) sessions.push({ name: b.title, sections: await readSession(b.body, 'Main') });
+        onCommit({ sessions, stats: { addedCount, fuzzyCount } });
+      } else {
+        const sections = await readSession(trimmed, targetSection === '__new__' ? (newSectionName.trim() || 'Imported') : targetSection);
+        onCommit({ sections, stats: { addedCount, fuzzyCount } });
+      }
       refreshLibrary();
-      setResult({ addedCount, fuzzyCount });
+      setResult({ addedCount, fuzzyCount, sessions: blocks.length >= 2 ? blocks.length : 0 });
       setText('');
       setImagePreview(null);
       setOcrStatus('idle');
@@ -387,7 +403,7 @@ export default function ImportProgrammePanel({
                 <CheckCircle2 size={16} style={{ color: '#16a34a' }} />
                 <div>
                   <p className="text-xs font-semibold" style={{ color: '#15803d' }}>
-                    {result.addedCount} exercise{result.addedCount === 1 ? '' : 's'} added from your text
+                    {result.addedCount} exercise{result.addedCount === 1 ? '' : 's'} added from your text{result.sessions ? `, split into ${result.sessions} sessions` : ''}
                   </p>
                   {result.fuzzyCount > 0 && (
                     <p className="text-[10px]" style={{ color: '#15803d' }}>
