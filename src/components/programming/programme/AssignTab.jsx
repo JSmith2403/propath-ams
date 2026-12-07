@@ -10,7 +10,7 @@ import { applyBlockTemplate } from '../../../utils/programmeTemplates';
  * "off" badge, NOT for filtering — assigning a template auto-activates
  * programming for that athlete).
  */
-function useAthleteOptions() {
+export function useAthleteOptions() {
   const [athletes, setAthletes] = useState([]);
   const [loading,  setLoading]  = useState(true);
   useEffect(() => {

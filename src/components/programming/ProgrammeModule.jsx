@@ -3,9 +3,11 @@ import { TabBar } from '../ui';
 
 const TemplatesTab = lazy(() => import('./programme/TemplatesTab'));
 const BuildTab     = lazy(() => import('./programme/BuildTab'));
+const SkeletonsTab = lazy(() => import('./programme/SkeletonsTab'));
 const AssignTab    = lazy(() => import('./programme/AssignTab'));
 
 const SUBTABS = [
+  { id: 'skeletons', label: 'Skeletons' },
   { id: 'build',     label: 'Build'     },
   { id: 'templates', label: 'Templates' },
   { id: 'assign',    label: 'Assign'    },
@@ -25,17 +27,18 @@ function SubTabLoader() {
 /**
  * ProgrammeModule (Brief 3.5 Part C) — top-level Programme page.
  *
- * Three sub-tabs:
+ * Sub-tabs:
+ *   • Skeletons — ready-made programme shapes to load onto an athlete (default)
  *   • Templates — saved block / session / exercise templates (Brief 5)
  *   • Build     — new template and one-off block creation (Brief 4)
  *   • Assign    — apply templates to athletes (Brief 5)
  *
- * Defaults to Templates on first entry. Sub-tab state is local to the
+ * Sub-tab state is local to the
  * page so navigating away and back returns to whichever tab was last
  * open during the session.
  */
 export default function ProgrammeModule() {
-  const [subTab, setSubTab] = useState('build');
+  const [subTab, setSubTab] = useState('skeletons');
   // tick increments whenever a template is created or deleted, so the
   // Templates and Assign sub-tabs re-fetch the list when the user
   // navigates back to them.
@@ -57,6 +60,7 @@ export default function ProgrammeModule() {
         <TabBar tabs={SUBTABS} active={subTab} onChange={setSubTab} className="mb-6 no-print" />
 
         <Suspense fallback={<SubTabLoader />}>
+          {subTab === 'skeletons' && <SkeletonsTab />}
           {subTab === 'templates' && <TemplatesTab tick={tick} onChange={bumpTick} />}
           {subTab === 'build'     && <BuildTab     onTemplateSaved={bumpTick} />}
           {subTab === 'assign'    && <AssignTab    tick={tick} />}
