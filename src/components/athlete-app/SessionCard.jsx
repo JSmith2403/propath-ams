@@ -9,7 +9,7 @@ function cleanName(name) {
   return String(name).replace(/\s+[—–]\s+/g, ': ');
 }
 
-export default function SessionCard({ session, index = 0, defaultOpen = false, onStart, isCompleted = false }) {
+export default function SessionCard({ session, index = 0, defaultOpen = false, onStart, isCompleted = false, readOnly = false }) {
   const [open, setOpen] = useState(defaultOpen);
 
   // Group items by section so we get a TeamBuildr-style breakdown
@@ -130,7 +130,8 @@ export default function SessionCard({ session, index = 0, defaultOpen = false, o
           ) : (
             <button
               onClick={() => onStart && onStart(session)}
-              className="w-full mt-4 rounded-md py-3 text-body font-bold transition-all flex items-center justify-center gap-2 active:scale-[0.99] bg-gold-500 text-white hover:bg-gold-600 shadow-xs"
+              disabled={readOnly}
+              className="w-full mt-4 rounded-md py-3 text-body font-bold transition-all flex items-center justify-center gap-2 active:scale-[0.99] bg-gold-500 text-white hover:bg-gold-600 shadow-xs disabled:opacity-50 disabled:pointer-events-none"
             >
               <Play size={16} fill="currentColor" />
               Start this session

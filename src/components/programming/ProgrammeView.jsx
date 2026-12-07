@@ -25,6 +25,7 @@ import ProgrammeCalendar, {
   _formatToastDate as formatToastDate,
 } from './ProgrammeCalendar';
 import AthleteWeekViewV2 from './AthleteWeekViewV2';
+import AthleteViewModal from './AthleteViewModal';
 import DayQuickAddMenu from './DayQuickAddMenu';
 import BlockBuilderModal from './programme/builder/BlockBuilderModal';
 import { buildBlockColourMap } from '../../utils/blockColours';
@@ -490,6 +491,7 @@ export default function ProgrammeView({
   // ── Toast state (shown after a successful drag-and-drop reschedule) ─────
   const [toast, setToast] = useState(null); // { msg, kind }
   const [weekImport, setWeekImport] = useState(false); // "Add training from text" open
+  const [athleteView, setAthleteView] = useState(false); // view-only look at the athlete's training screen
   const toastTimer = useRef(null);
   const showToast = (msg, kind = 'success') => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -604,14 +606,18 @@ export default function ProgrammeView({
       {/* Block timeline above the calendar.
           Click block → session builder for that athlete's snapshot.
           Pencil hover-icon on block → block-details modal (name/dates). */}
-      {canEdit && (
-        <div className="flex justify-end -mb-3">
+      <div className="flex justify-end gap-2 -mb-3">
+        <button onClick={() => setAthleteView(true)}
+          className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-gray-300 text-gray-700 bg-white hover:bg-gray-50">
+          Athlete view
+        </button>
+        {canEdit && (
           <button onClick={() => setWeekImport(true)}
             className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-gray-300 text-gray-700 bg-white hover:bg-gray-50">
             Add training from text
           </button>
-        </div>
-      )}
+        )}
+      </div>
       <BlockTimelineBar
         blocks={realBlocks}
         canEdit={canEdit}
@@ -690,6 +696,8 @@ export default function ProgrammeView({
         onDelete={handleBlockDelete}
         onClickLinkedEvent={openEdit}
       />
+
+      {athleteView && <AthleteViewModal athlete={athlete} onClose={() => setAthleteView(false)} />}
 
       {weekImport && (
         <WeekTextImportModal
