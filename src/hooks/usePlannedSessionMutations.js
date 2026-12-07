@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { getWeekBoard, setWeekBoard } from './useWeekBoard';
 import { parseDate, addDaysISO, mondayOfISO } from '../utils/blockHelpers';
 
 /** Reserved block_name used for the lightweight, auto-created 1-week
@@ -258,220 +259,185 @@ export async function listAddableSessionsForDate(athleteId, plannedDateISO) {
 
 // ─── Paste a copied run of weeks ─────────────────────────────────────────────
 
-/** Next free session_order in a block, remembered per block so several clones in one paste don't collide. */
-async function nextSessionOrder(blockId, counters) {
-  if (!counters.has(blockId)) {
-    const { data } = await supabase
-      .from('block_sessions').select('session_order')
-      .eq('block_id', blockId).order('session_order', { ascending: false }).limit(1).maybeSingle();
-    counters.set(blockId, (data?.session_order ?? -1) + 1);
-  }
-  const n = counters.get(blockId);
-  counters.set(blockId, n + 1);
-  return n;
+// ── Copy & paste ─────────────────────────────────────────────────────────
+// Reads and writes happen in batches (one request per table, not per session), with ids made here so
+// nothing has to be read back between writes.
+
+const rows = async (query) => {
+  const { data, error } = await query;
+  if (error) throw error;
+  return data || [];
+};
+const chunks = (list, size) => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, i * size + size));
+
+/** Everything needed to recreate the given planned sessions. */
+export async function readSessionsForCopy(plannedIds) {
+  const planned = await rows(supabase.from('planned_sessions')
+    .select('id, athlete_id, block_id, block_session_id, week_number').in('id', plannedIds));
+  const ids = [...new Set(planned.map(p => p.block_session_id))];
+  if (!ids.length) return { planned, sessions: [], sections: [], exercises: [], notes: [], loads: [] };
+  const [sessions, sections, exercises, notes] = await Promise.all([
+    rows(supabase.from('block_sessions').select('id, session_name, coach_notes').in('id', ids)),
+    rows(supabase.from('session_sections').select('id, block_session_id, name, display_order, is_warm_up').in('block_session_id', ids)),
+    rows(supabase.from('session_exercises')
+      .select('id, block_session_id, section_id, superset_group_id, exercise_id, display_order, group_label, group_colour, prescription_type, notes, is_warm_up')
+      .in('block_session_id', ids)),
+    rows(supabase.from('session_step_notes').select('block_session_id, section_id, display_order, content').in('block_session_id', ids)),
+  ]);
+  // Asked for in small groups: one request returns at most 1,000 rows, and a long block has many per exercise.
+  const loads = (await Promise.all(chunks(exercises.map(e => e.id), 30).map(group => rows(supabase.from('exercise_week_prescriptions')
+    .select('session_exercise_id, week_number, sets, reps, target_value, rest_seconds, override_exercise_id')
+    .in('session_exercise_id', group))))).flat();
+  return { planned, sessions, sections, exercises, notes, loads };
 }
 
 /**
- * Full copy of a block_session into another block: name, notes, sections, every exercise (with its section,
- * superset grouping, warm-up flag, notes). Prescriptions are copied separately, per week, so the same clone
- * can serve several pasted weeks. Returns the new id and a map of old exercise id → new exercise id.
+ * Put a clipboard on the board and keep a copy of what's in it, so pasting is quick and still works if the
+ * original is moved or deleted afterwards.
  */
-async function cloneBlockSessionFull(sourceBlockSessionId, targetBlockId, counters) {
-  const { data: src, error: e1 } = await supabase
-    .from('block_sessions').select('session_name, coach_notes').eq('id', sourceBlockSessionId).single();
-  if (e1) return { ok: false, error: e1 };
-
-  const { data: ns, error: e2 } = await supabase
-    .from('block_sessions')
-    .insert({
-      block_id: targetBlockId,
-      session_name: src.session_name,
-      session_order: await nextSessionOrder(targetBlockId, counters),
-      coach_notes: src.coach_notes,
-    })
-    .select().single();
-  if (e2) return { ok: false, error: e2 };
-
-  const { data: srcSections, error: e3 } = await supabase
-    .from('session_sections').select('id, name, display_order, is_warm_up')
-    .eq('block_session_id', sourceBlockSessionId).order('display_order', { ascending: true });
-  if (e3) return { ok: false, error: e3, blockSessionId: ns.id };
-  const sectionMap = new Map();
-  if (srcSections?.length) {
-    const { data: newSections, error: e4 } = await supabase
-      .from('session_sections')
-      .insert(srcSections.map(({ id: _id, ...rest }) => ({ ...rest, block_session_id: ns.id })))
-      .select();
-    if (e4) return { ok: false, error: e4, blockSessionId: ns.id };
-    srcSections.forEach((sec, i) => sectionMap.set(sec.id, newSections[i].id));
-  }
-
-  const { data: srcEx, error: e5 } = await supabase
-    .from('session_exercises')
-    .select('id, exercise_id, display_order, group_label, group_colour, prescription_type, notes, is_warm_up, section_id, superset_group_id')
-    .eq('block_session_id', sourceBlockSessionId).order('display_order', { ascending: true });
-  if (e5) return { ok: false, error: e5, blockSessionId: ns.id };
-
-  const exMap = new Map();
-  if (srcEx?.length) {
-    const supersetMap = new Map();
-    const rows = srcEx.map(({ id: _id, section_id, superset_group_id, ...rest }) => {
-      if (superset_group_id && !supersetMap.has(superset_group_id)) supersetMap.set(superset_group_id, crypto.randomUUID());
-      return {
-        ...rest,
-        block_session_id: ns.id,
-        section_id: section_id ? (sectionMap.get(section_id) ?? null) : null,
-        superset_group_id: superset_group_id ? supersetMap.get(superset_group_id) : null,
-      };
-    });
-    const { data: newEx, error: e6 } = await supabase.from('session_exercises').insert(rows).select();
-    if (e6) return { ok: false, error: e6, blockSessionId: ns.id };
-    srcEx.forEach((ex, i) => exMap.set(ex.id, newEx[i].id));
-  }
-  return { ok: true, blockSessionId: ns.id, exMap };
+export function copyToBoard(clip) {
+  setWeekBoard(clip);
+  if (!clip) return;
+  readSessionsForCopy(clip.items.map(i => i.plannedId))
+    .then(snapshot => { if (getWeekBoard() === clip) setWeekBoard({ ...clip, snapshot }); })
+    .catch(() => { /* paste will read the originals instead */ });
 }
 
-/** Copy the loads for one source week onto a clone, as the target week. Exact week, else the nearest earlier one, else the first. */
-async function copyWeekPrescriptions(exMap, sourceWeek, targetWeek) {
-  const oldIds = [...exMap.keys()];
-  if (!oldIds.length) return { ok: true };
-  const { data, error } = await supabase
-    .from('exercise_week_prescriptions')
-    .select('session_exercise_id, week_number, sets, reps, target_value, rest_seconds, override_exercise_id')
-    .in('session_exercise_id', oldIds);
-  if (error) return { ok: false, error };
-
-  const byEx = new Map();
-  for (const p of data || []) {
-    if (!byEx.has(p.session_exercise_id)) byEx.set(p.session_exercise_id, []);
-    byEx.get(p.session_exercise_id).push(p);
-  }
-  const rows = [];
-  for (const [oldId, list] of byEx) {
-    list.sort((a, b) => a.week_number - b.week_number);
-    const pick = list.find(p => p.week_number === sourceWeek)
-      || [...list].reverse().find(p => p.week_number < sourceWeek)
-      || list[0];
-    rows.push({
-      session_exercise_id: exMap.get(oldId),
-      week_number: targetWeek,
-      sets: pick.sets,
-      reps: pick.reps,
-      target_value: pick.target_value,
-      rest_seconds: pick.rest_seconds,
-      override_exercise_id: pick.override_exercise_id,
-    });
-  }
-  if (!rows.length) return { ok: true };
-  const { error: insErr } = await supabase.from('exercise_week_prescriptions').insert(rows);
-  return insErr ? { ok: false, error: insErr } : { ok: true };
-}
-
-async function fillWeekPrescriptions(blockSessionId, sourceWeek, targetWeek) {
-  if (sourceWeek === targetWeek) return { ok: true };
-  const { data: exs, error } = await supabase.from('session_exercises').select('id').eq('block_session_id', blockSessionId);
-  if (error) return { ok: false, error };
-  if (!exs?.length) return { ok: true };
-  const { data: have, error: e2 } = await supabase.from('exercise_week_prescriptions').select('session_exercise_id')
-    .in('session_exercise_id', exs.map(x => x.id)).eq('week_number', targetWeek);
-  if (e2) return { ok: false, error: e2 };
-  const done = new Set((have || []).map(r => r.session_exercise_id));
-  return copyWeekPrescriptions(new Map(exs.filter(x => !done.has(x.id)).map(x => [x.id, x.id])), sourceWeek, targetWeek);
+/** The loads to use for `week`: that week's, else the nearest earlier one, else the first there is. */
+function loadFor(loads, exerciseId, week) {
+  const list = loads.filter(l => l.session_exercise_id === exerciseId).sort((a, b) => a.week_number - b.week_number);
+  return list.find(l => l.week_number === week) || [...list].reverse().find(l => l.week_number < week) || list[0] || null;
 }
 
 /**
  * Paste planned sessions onto an athlete (the same one or another).
  *
  * pairs = [{ plannedId, targetDateISO }] — see planPaste() in utils/weekClipboard.
+ * Inside the same athlete's block the session is shared with that week's loads; anywhere else it is
+ * copied in full into whatever block covers the date (a one-week FreeForm block if none does).
  *
- *   • Same athlete, target date inside the source session's own block → the session is simply re-planned on
- *     the new date and follows that block's programme for the new week (how copy/repeat already behaves).
- *   • Anywhere else (a different block, no block yet, another athlete) → the session is copied in full, with
- *     the loads it had in its source week, into the block covering that date — or a new FreeForm week.
- *
- * Returns { ok, copied, reused, cloned, missing, created } where `created` is what undoPastedSessions() needs.
+ * → { ok, copied, reused, cloned, missing, created } — `created` is what undoPastedSessions() takes back.
  */
-export async function pastePlannedSessions({ pairs, targetAthleteId }) {
+export async function pastePlannedSessions({ pairs, targetAthleteId, snapshot = null }) {
   const created = { plannedIds: [], blockSessionIds: [], blockIds: [] };
   if (!pairs?.length) return { ok: true, copied: 0, reused: 0, cloned: 0, missing: 0, created };
+  try {
+    const wanted = [...new Set(pairs.map(p => p.plannedId))];
+    const kept = snapshot && wanted.every(id => snapshot.planned.some(p => p.id === id));
+    const src = kept ? snapshot : await readSessionsForCopy(wanted);
+    const srcById = new Map(src.planned.map(p => [p.id, p]));
+    const live = pairs.filter(p => srcById.has(p.plannedId));
+    if (!live.length) throw new Error('Nothing to paste — the copied sessions no longer exist.');
 
-  const { data: srcRows, error: e1 } = await supabase
-    .from('planned_sessions').select('id, athlete_id, block_id, block_session_id, week_number')
-    .in('id', pairs.map(p => p.plannedId));
-  if (e1) return { ok: false, error: e1, created };
-  const srcById = new Map(srcRows.map(r => [r.id, r]));
-
-  const { data: blocks, error: e2 } = await supabase
-    .from('training_blocks').select('id, start_date, end_date')
-    .in('id', [...new Set(srcRows.map(r => r.block_id))]);
-  if (e2) return { ok: false, error: e2, created };
-  const blockById = new Map(blocks.map(b => [b.id, b]));
-
-  const clones = new Map();        // "srcBlockSession|targetBlock" → { blockSessionId, exMap }
-  const weeksDone = new Set();     // "cloneId|targetWeek" — loads already copied
-  const counters = new Map();      // session_order counters per target block
-  const blockForDate = new Map();  // dateISO → target block
-  const rows = [];
-  let reused = 0, cloned = 0, missing = 0;
-
-  for (const { plannedId, targetDateISO } of pairs) {
-    const src = srcById.get(plannedId);
-    if (!src) { missing++; continue; }
-    const srcBlock = blockById.get(src.block_id);
-    const reuseWeek = src.athlete_id === targetAthleteId && srcBlock
-      ? weekNumberWithin(srcBlock.start_date, srcBlock.end_date, targetDateISO) : null;
-
-    if (reuseWeek != null) {
-      rows.push({ athlete_id: targetAthleteId, block_id: src.block_id, block_session_id: src.block_session_id,
-        week_number: reuseWeek, planned_date: targetDateISO, status: 'planned' });
-      // A week of the block with no sets and reps yet takes them from the week that was copied.
-      const wk = `${src.block_session_id}|${reuseWeek}`;
-      if (!weeksDone.has(wk)) {
-        weeksDone.add(wk);
-        const f = await fillWeekPrescriptions(src.block_session_id, src.week_number, reuseWeek);
-        if (!f.ok) return { ok: false, error: f.error, created };
+    // 1. Which block each date goes into.
+    const blocks = await rows(supabase.from('training_blocks').select('id, start_date, end_date, display_order').eq('athlete_id', targetAthleteId));
+    const covers = (b, iso) => weekNumberWithin(b.start_date, b.end_date, iso) != null;
+    let order = Math.max(0, ...blocks.map(b => b.display_order || 0));
+    const newBlocks = [];
+    const plan = live.map(({ plannedId, targetDateISO }) => {
+      const s = srcById.get(plannedId);
+      const own = s.athlete_id === targetAthleteId ? blocks.find(b => b.id === s.block_id && covers(b, targetDateISO)) : null;
+      let target = own || blocks.find(b => covers(b, targetDateISO)) || newBlocks.find(b => covers(b, targetDateISO));
+      if (!target) {
+        const start = mondayOfISO(targetDateISO);
+        target = { id: crypto.randomUUID(), athlete_id: targetAthleteId, block_name: FREEFORM_NAME, start_date: start,
+          end_date: addDaysISO(start, 6), duration_weeks: 1, display_order: ++order };
+        newBlocks.push(target);
       }
-      reused++;
-      continue;
+      return { s, date: targetDateISO, target, own: !!own, week: weekNumberWithin(target.start_date, target.end_date, targetDateISO) };
+    });
+
+    const existing = await rows(supabase.from('block_sessions').select('id, block_id, session_order')
+      .in('block_id', [...new Set(plan.map(x => x.target.id))]));
+    const nextOrder = new Map();
+    existing.forEach(b => nextOrder.set(b.block_id, Math.max(nextOrder.get(b.block_id) ?? 0, b.session_order + 1)));
+
+    // 2. Work out every row to write.
+    const add = { blockSessions: [], sections: [], exercises: [], notes: [], loads: [] };
+    const clones = new Map();        // "source session|target block" → { id, exercises: [[oldId, newId]] }
+    const loaded = new Set();        // "clone|week" already given loads
+    const shared = [];               // sessions reused inside their own block: { blockSessionId, from, to }
+    const plannedRows = [];
+    let reused = 0, cloned = 0;
+
+    for (const { s, date, target, own, week } of plan) {
+      const stillThere = own && existing.some(b => b.id === s.block_session_id);
+      let blockSessionId = s.block_session_id;
+      if (stillThere) {
+        if (week !== s.week_number) shared.push({ blockSessionId, from: s.week_number, to: week });
+        reused++;
+      } else {
+        const key = `${s.block_session_id}|${target.id}`;
+        let clone = clones.get(key);
+        if (!clone) {
+          const original = src.sessions.find(x => x.id === s.block_session_id);
+          if (!original) throw new Error('One of the copied sessions no longer exists. Copy it again.');
+          const id = crypto.randomUUID();
+          const sessionOrder = nextOrder.get(target.id) ?? 0;
+          nextOrder.set(target.id, sessionOrder + 1);
+          add.blockSessions.push({ id, block_id: target.id, session_name: original.session_name, session_order: sessionOrder, coach_notes: original.coach_notes });
+
+          const sectionIds = new Map();
+          src.sections.filter(x => x.block_session_id === s.block_session_id).forEach(({ id: old, ...rest }) => {
+            sectionIds.set(old, crypto.randomUUID());
+            add.sections.push({ ...rest, id: sectionIds.get(old), block_session_id: id });
+          });
+          const supersets = new Map();
+          const exercises = [];
+          src.exercises.filter(x => x.block_session_id === s.block_session_id).forEach(({ id: old, section_id, superset_group_id, ...rest }) => {
+            if (superset_group_id && !supersets.has(superset_group_id)) supersets.set(superset_group_id, crypto.randomUUID());
+            const newId = crypto.randomUUID();
+            exercises.push([old, newId]);
+            add.exercises.push({ ...rest, id: newId, block_session_id: id, section_id: sectionIds.get(section_id) ?? null,
+              superset_group_id: superset_group_id ? supersets.get(superset_group_id) : null });
+          });
+          src.notes.filter(x => x.block_session_id === s.block_session_id).forEach(n => {
+            add.notes.push({ block_session_id: id, section_id: sectionIds.get(n.section_id) ?? null, display_order: n.display_order, content: n.content });
+          });
+          clone = { id, exercises };
+          clones.set(key, clone);
+        }
+        blockSessionId = clone.id;
+        if (!loaded.has(`${clone.id}|${week}`)) {
+          loaded.add(`${clone.id}|${week}`);
+          clone.exercises.forEach(([old, newId]) => {
+            const l = loadFor(src.loads, old, s.week_number);
+            if (l) add.loads.push({ session_exercise_id: newId, week_number: week, sets: l.sets, reps: l.reps, target_value: l.target_value, rest_seconds: l.rest_seconds, override_exercise_id: l.override_exercise_id });
+          });
+        }
+        cloned++;
+      }
+      plannedRows.push({ id: crypto.randomUUID(), athlete_id: targetAthleteId, block_id: target.id, block_session_id: blockSessionId,
+        week_number: week, planned_date: date, status: 'planned' });
     }
 
-    let target = blockForDate.get(targetDateISO);
-    if (!target) {
-      const found = await findOrCreateFreeFormBlock(targetAthleteId, targetDateISO);
-      if (!found.ok) return { ok: false, error: found.error, created };
-      target = found.block;
-      if (found.created) created.blockIds.push(target.id);
-      blockForDate.set(targetDateISO, target);
-    }
-    const targetWeek = weekNumberWithin(target.start_date, target.end_date, targetDateISO);
+    // 3. Write, parents before children.
+    const insert = (table, list) => (list.length ? rows(supabase.from(table).insert(list)) : null);
+    if (newBlocks.length) { await insert('training_blocks', newBlocks); created.blockIds = newBlocks.map(b => b.id); }
+    if (add.blockSessions.length) { await insert('block_sessions', add.blockSessions); created.blockSessionIds = add.blockSessions.map(b => b.id); }
+    await insert('session_sections', add.sections);
+    await Promise.all([insert('session_exercises', add.exercises), insert('session_step_notes', add.notes)]);
+    await insert('exercise_week_prescriptions', add.loads);
 
-    const key = `${src.block_session_id}|${target.id}`;
-    let clone = clones.get(key);
-    if (!clone) {
-      const c = await cloneBlockSessionFull(src.block_session_id, target.id, counters);
-      if (c.blockSessionId) created.blockSessionIds.push(c.blockSessionId);
-      if (!c.ok) return { ok: false, error: c.error, created };
-      clone = c;
-      clones.set(key, clone);
+    // A week of a shared block with no sets and reps yet takes them from the week that was copied.
+    if (shared.length) {
+      const current = await rows(supabase.from('session_exercises').select('id, block_session_id')
+        .in('block_session_id', [...new Set(shared.map(x => x.blockSessionId))]));
+      const fill = new Map();
+      shared.forEach(({ blockSessionId, from, to }) => current.filter(e => e.block_session_id === blockSessionId).forEach(e => {
+        const l = loadFor(src.loads, e.id, from);
+        if (l) fill.set(`${e.id}|${to}`, { session_exercise_id: e.id, week_number: to, sets: l.sets, reps: l.reps, target_value: l.target_value, rest_seconds: l.rest_seconds, override_exercise_id: l.override_exercise_id });
+      }));
+      if (fill.size) await rows(supabase.from('exercise_week_prescriptions')
+        .upsert([...fill.values()], { onConflict: 'session_exercise_id,week_number', ignoreDuplicates: true }));
     }
-    const wk = `${clone.blockSessionId}|${targetWeek}`;
-    if (!weeksDone.has(wk)) {
-      weeksDone.add(wk);
-      const p = await copyWeekPrescriptions(clone.exMap, src.week_number, targetWeek);
-      if (!p.ok) return { ok: false, error: p.error, created };
-    }
-    rows.push({ athlete_id: targetAthleteId, block_id: target.id, block_session_id: clone.blockSessionId,
-      week_number: targetWeek, planned_date: targetDateISO, status: 'planned' });
-    cloned++;
+
+    await insert('planned_sessions', plannedRows);
+    created.plannedIds = plannedRows.map(r => r.id);
+    return { ok: true, copied: plannedRows.length, reused, cloned, missing: pairs.length - live.length, created };
+  } catch (error) {
+    return { ok: false, error, created };
   }
-
-  if (!rows.length) {
-    return { ok: false, error: new Error('Nothing to paste — the copied sessions no longer exist.'), created };
-  }
-  const { data, error } = await supabase.from('planned_sessions').insert(rows).select('id');
-  if (error) return { ok: false, error, created };
-  created.plannedIds = (data || []).map(r => r.id);
-  return { ok: true, copied: rows.length, reused, cloned, missing, created };
 }
 
 /** Take back a paste: remove the sessions it added, the copies it made, and any FreeForm weeks it created. */
@@ -492,16 +458,20 @@ export async function undoPastedSessions(created) {
   return { ok: true };
 }
 
-/** Clear 'planned' (not completed / missed) sessions from a date range — the "Replace" choice when pasting over a busy week. */
-export async function clearPlannedInRange(athleteId, startISO, endISO) {
+/** The 'planned' (not completed / missed) sessions in a date range — what "Replace" removes after pasting. */
+export async function listPlannedInRange(athleteId, startISO, endISO) {
   const { data, error } = await supabase
     .from('planned_sessions').select('id')
     .eq('athlete_id', athleteId).eq('status', 'planned')
     .gte('planned_date', startISO).lte('planned_date', endISO);
   if (error) return { ok: false, error };
-  for (const { id } of data || []) {
+  return { ok: true, ids: (data || []).map(r => r.id) };
+}
+
+export async function deletePlannedSessions(ids) {
+  for (const id of ids) {
     const res = await deletePlannedSession(id);
     if (!res.ok) return res;
   }
-  return { ok: true, deleted: (data || []).length };
+  return { ok: true, deleted: ids.length };
 }

@@ -7,7 +7,7 @@ import { usePlannedSessions, plannedSessionsAsEvents } from '../../hooks/usePlan
 import { useAttendanceForRange } from '../../hooks/useSessionAttendance';
 import {
   movePlannedSession, copyPlannedSession, deletePlannedSession,
-  pastePlannedSessions, undoPastedSessions, clearPlannedInRange,
+  pastePlannedSessions, undoPastedSessions, listPlannedInRange, deletePlannedSessions, copyToBoard,
 } from '../../hooks/usePlannedSessionMutations';
 import { useWeekBoard, setWeekBoard } from '../../hooks/useWeekBoard';
 import { buildWeekClipboard, buildSessionClipboard, clipboardLabel, planPaste, planPasteOnDay, pasteSpan } from '../../utils/weekClipboard';
@@ -159,7 +159,7 @@ export default function ProgrammeView({
   const handleCopyWeeks = (aISO, bISO) => {
     const clip = buildWeekClipboard(plannedEvents, aISO, bISO, { athleteId: athlete.id, athleteName: athlete.name });
     if (!clip.items.length) { showToast('No planned sessions in those weeks.', 'error'); return; }
-    setWeekBoard(clip);
+    copyToBoard(clip);
     setLastPaste(null);
     showToast(`Copied ${clip.weeks} week${clip.weeks === 1 ? '' : 's'} (${clip.items.length} sessions) to the board`);
   };
@@ -169,15 +169,18 @@ export default function ProgrammeView({
     setPasteConfirm(null);
     setPasting(true);
     const span = pasteSpan(board, mondayISO);
+    // Replace: note what is there now, paste, and only then remove the old ones, so a failed paste loses nothing.
+    let old = [];
     if (mode === 'replace') {
-      const cleared = await clearPlannedInRange(athlete.id, span.startISO, span.endISO);
-      if (!cleared.ok) {
+      const found = await listPlannedInRange(athlete.id, span.startISO, span.endISO);
+      if (!found.ok) {
         setPasting(false);
-        showToast(`Couldn't clear those weeks. ${cleared.error?.message || ''}`.trim(), 'error');
+        showToast(`Couldn't read those weeks. ${found.error?.message || ''}`.trim(), 'error');
         return;
       }
+      old = found.ids;
     }
-    const res = await pastePlannedSessions({ pairs: planPaste(board, mondayISO), targetAthleteId: athlete.id });
+    const res = await pastePlannedSessions({ pairs: planPaste(board, mondayISO), targetAthleteId: athlete.id, snapshot: board.snapshot });
     if (!res.ok) {
       await undoPastedSessions(res.created);   // don't leave half a paste behind
       setPasting(false);
@@ -185,9 +188,11 @@ export default function ProgrammeView({
       showToast(`Couldn't paste. ${res.error?.message || ''}`.trim(), 'error');
       return;
     }
+    const cleared = old.length ? await deletePlannedSessions(old) : { ok: true };
     setPasting(false);
     refreshPlanned();
     setProgrammeVersion(v => v + 1);
+    if (!cleared.ok) showToast(`Pasted, but couldn't remove some of the old sessions. ${cleared.error?.message || ''}`.trim(), 'error');
     setLastPaste({ created: res.created, copied: res.copied, span, canUndo: mode !== 'replace', replaced: mode === 'replace' });
   };
 
@@ -201,7 +206,7 @@ export default function ProgrammeView({
 
   // Single session copied from its pill, or a paste dropped on one day of the month view.
   const handleCopySession = (event) => {
-    setWeekBoard(buildSessionClipboard(
+    copyToBoard(buildSessionClipboard(
       [{ plannedId: event._planned_id, dateISO: event.start_date, name: event.event_name }],
       { athleteId: athlete.id, athleteName: athlete.name },
     ));
@@ -212,7 +217,7 @@ export default function ProgrammeView({
     if (!board || pasting) return;
     setPasting(true);
     const pairs = planPasteOnDay(board, targetISO);
-    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id });
+    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id, snapshot: board.snapshot });
     if (!res.ok) await undoPastedSessions(res.created);
     setPasting(false);
     refreshPlanned();
@@ -668,6 +673,14 @@ export default function ProgrammeView({
           blocks={blocks}
           blockColourMap={blockColourMap}
           renderDayHover={canEdit ? (iso, helpers) => (
+            <>
+            {board && (
+              <button onClick={() => handlePaste(iso)} disabled={pasting}
+                className="absolute bottom-1 left-1 right-1 z-10 rounded text-[10px] font-bold py-1 text-white disabled:opacity-60"
+                style={{ backgroundColor: '#437E8D' }}>
+                {pasting ? 'Pasting…' : 'Paste here'}
+              </button>
+            )}
             <DayQuickAddMenu
               dateISO={iso}
               clipboard={board ? { name: board.items.length === 1 ? board.items[0].name : clipboardLabel(board) } : null}
@@ -678,6 +691,7 @@ export default function ProgrammeView({
               keepAlive={helpers.keepAlive}
               release={helpers.release}
             />
+            </>
           ) : null}
           onCopyPlanned={canEdit ? handleCopySession : null}
           onDeletePlanned={canEdit ? (event) => setConfirmDeleteSession(event) : null}

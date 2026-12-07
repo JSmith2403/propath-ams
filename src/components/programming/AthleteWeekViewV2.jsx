@@ -18,6 +18,7 @@ import {
   movePlannedSession,
   copyPlannedSession,
   pastePlannedSessions,
+  copyToBoard,
   undoPastedSessions,
   deletePlannedSession,
   bulkDeletePlannedSessions,
@@ -362,24 +363,27 @@ export default function AthleteWeekViewV2({
       { athleteId: athlete.id, athleteName: athlete.name },
     );
     if (!clip) return;
-    setWeekBoard(clip);
+    copyToBoard(clip);
     clearSelection();
     setToast({ kind: 'info', text: `Copied ${clipboardLabel(clip)}. Go to any week and paste.` });
   };
 
-  const runPaste = async (pairs, doneText) => {
+  const [pastingOn, setPastingOn] = useState(null);   // the day (or 'week') being pasted into, for the button label
+  const runPaste = async (pairs, doneText, snapshot = null, where = null) => {
     if (!pairs.length || busy) return;
     setBusy(true);
-    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id });
+    setPastingOn(where);
+    const res = await pastePlannedSessions({ pairs, targetAthleteId: athlete.id, snapshot });
     if (!res.ok) await undoPastedSessions(res.created);   // don't leave half a paste behind
     setBusy(false);
+    setPastingOn(null);
     refresh(); onChanged && onChanged();
     if (!res.ok) { setToast({ kind: 'error', text: res.error?.message || 'Could not paste.' }); return; }
     setToast({ kind: 'info', text: doneText(res.copied), undo: res.created });
   };
 
-  const pasteIntoWeek = () => runPaste(planPaste(board, days[0]), n => `Pasted ${n} session${n === 1 ? '' : 's'} into this week.`);
-  const pasteOnDay = (dayISO) => runPaste(planPasteOnDay(board, dayISO), n => `Pasted ${n} session${n === 1 ? '' : 's'}.`);
+  const pasteIntoWeek = () => runPaste(planPaste(board, days[0]), n => `Pasted ${n} session${n === 1 ? '' : 's'} into this week.`, board.snapshot, 'week');
+  const pasteOnDay = (dayISO) => runPaste(planPasteOnDay(board, dayISO), n => `Pasted ${n} session${n === 1 ? '' : 's'}.`, board.snapshot, dayISO);
 
   const undoPaste = async (created) => {
     setToast(null);
@@ -552,7 +556,7 @@ export default function AthleteWeekViewV2({
               className="px-2.5 py-0.5 rounded font-bold text-white disabled:opacity-50 whitespace-nowrap"
               style={{ backgroundColor: '#437E8D' }}
             >
-              {busy ? 'Pasting…' : 'Paste into this week'}
+              {pastingOn === 'week' ? 'Pasting…' : 'Paste into this week'}
             </button>
             <button onClick={() => setWeekBoard(null)} aria-label="Clear copied sessions" className="text-gray-400 hover:text-gray-700"><X size={13} /></button>
           </div>
@@ -668,7 +672,7 @@ export default function AthleteWeekViewV2({
                     className="mx-2 mt-1.5 flex items-center justify-center gap-1 px-2 py-1 rounded border text-[10px] font-semibold disabled:opacity-50 hover:bg-white"
                     style={{ borderColor: '#437E8D', color: '#437E8D', borderStyle: 'dashed' }}
                   >
-                    <ClipboardPaste size={10} /> Paste here
+                    <ClipboardPaste size={10} /> {pastingOn === dayISO ? 'Pasting…' : 'Paste here'}
                   </button>
                 )}
 

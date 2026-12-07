@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // A small in-memory stand-in for the database: enough of the query builder for copy and move.
 const db = {};
+const writes = [];
 let nextId = 0;
 vi.mock('../lib/supabase', () => {
   const from = (table) => {
@@ -11,7 +12,11 @@ vi.mock('../lib/supabase', () => {
       db[table] ||= [];
       const match = (r) => filters.every(f => f(r));
       let rows;
-      if (op === 'insert') {
+      if (op !== 'select') writes.push(`${op} ${table}`);
+      if (op === 'upsert') {
+        rows = [].concat(payload).filter(p => !db[table].some(r => r.session_exercise_id === p.session_exercise_id && r.week_number === p.week_number));
+        db[table].push(...rows.map(r => ({ id: `new${++nextId}`, ...r })));
+      } else if (op === 'insert') {
         rows = [].concat(payload).map(r => ({ id: `new${++nextId}`, ...r }));
         db[table].push(...rows);
       } else {
@@ -26,6 +31,7 @@ vi.mock('../lib/supabase', () => {
     const q = {
       select: () => q,
       insert: (p) => { op = 'insert'; payload = p; return q; },
+      upsert: (p) => { op = 'upsert'; payload = p; return q; },
       update: (p) => { op = 'update'; payload = p; return q; },
       delete: () => { op = 'delete'; return q; },
       eq: (c, v) => { filters.push(r => r[c] === v); return q; },
@@ -44,16 +50,18 @@ vi.mock('../lib/supabase', () => {
   return { supabase: { from } };
 });
 
-const { copyPlannedSession, movePlannedSession, pastePlannedSessions } = await import('./usePlannedSessionMutations');
+const { copyPlannedSession, movePlannedSession, pastePlannedSessions, readSessionsForCopy } = await import('./usePlannedSessionMutations');
 
 beforeEach(() => {
   Object.keys(db).forEach(k => delete db[k]);
+  writes.length = 0;
   Object.assign(db, {
     training_blocks: [{ id: 'blk', athlete_id: 'a', block_name: 'FreeForm', start_date: '2026-12-07', end_date: '2026-12-13', display_order: 1 }],
     block_sessions: [{ id: 'bs', block_id: 'blk', session_name: 'Lower', session_order: 0, coach_notes: null }],
     session_sections: [{ id: 'sec', block_session_id: 'bs', name: 'Main', display_order: 0, is_warm_up: false }],
     session_exercises: [{ id: 'ex', block_session_id: 'bs', section_id: 'sec', exercise_id: 'squat', display_order: 0 }],
     exercise_week_prescriptions: [{ id: 'rx', session_exercise_id: 'ex', week_number: 1, sets: 4, reps: '5' }],
+    session_step_notes: [{ id: 'n', block_session_id: 'bs', section_id: 'sec', display_order: 1, content: 'Pause at the bottom' }],
     planned_sessions: [{ id: 'p', athlete_id: 'a', block_id: 'blk', block_session_id: 'bs', week_number: 1, planned_date: '2026-12-07', status: 'planned' }],
   });
 });
@@ -89,5 +97,23 @@ describe('copying and moving sessions between weeks', () => {
     const res = await movePlannedSession('p', '2026-12-16');
     expect(res.ok).toBe(false);
     expect(db.planned_sessions.map(r => r.planned_date)).toEqual(['2026-12-07']);
+  });
+});
+
+describe('pasting several at once', () => {
+  const pairs = ['2027-01-04', '2027-01-06', '2027-01-11'].map(targetDateISO => ({ plannedId: 'p', targetDateISO }));
+  it('writes each table once, however many sessions', async () => {
+    expect(await pastePlannedSessions({ pairs, targetAthleteId: 'a' })).toMatchObject({ ok: true, copied: 3 });
+    expect(new Set(writes).size).toBe(writes.length);
+    expect(db.session_step_notes.filter(n => n.content === 'Pause at the bottom')).toHaveLength(3);   // the original and one per new week
+  });
+  it('still pastes after the original has been deleted', async () => {
+    const snapshot = await readSessionsForCopy(['p']);
+    ['planned_sessions', 'block_sessions', 'session_sections', 'session_exercises', 'exercise_week_prescriptions', 'session_step_notes']
+      .forEach(t => { db[t] = []; });
+    const res = await pastePlannedSessions({ pairs: pairs.slice(0, 1), targetAthleteId: 'a', snapshot });
+    expect(res).toMatchObject({ ok: true, copied: 1 });
+    expect(db.session_exercises).toHaveLength(1);
+    expect(db.exercise_week_prescriptions[0]).toMatchObject({ sets: 4, reps: '5' });
   });
 });
