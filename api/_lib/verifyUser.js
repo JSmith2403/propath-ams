@@ -28,10 +28,20 @@ export async function requireUser(req, res) {
     return null;
   }
 
-  const r = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
-    headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
-  });
-
+  // Only a rejected token means "sign in again". If the auth service itself is busy or unreachable the
+  // caller must be told to retry, not that their session ended (that signed people out on a blip).
+  let r;
+  try {
+    r = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
+      headers: { apikey: anonKey, Authorization: `Bearer ${token}` },
+    });
+  } catch (_) {
+    r = null;
+  }
+  if (!r || r.status >= 500 || r.status === 429) {
+    res.status(503).json({ ok: false, error: 'Could not check your sign-in just now. Try again.' });
+    return null;
+  }
   if (!r.ok) {
     res.status(401).json({ ok: false, error: 'Session expired — sign in again.' });
     return null;

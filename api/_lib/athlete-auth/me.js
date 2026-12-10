@@ -25,11 +25,13 @@ export default async function handler(req, res) {
     return;
   }
 
-  const { data: roleRow } = await admin
+  const { data: roleRow, error: roleErr } = await admin
     .from('user_roles')
     .select('role, athlete_id')
     .eq('user_id', user.id)
     .maybeSingle();
+  // A failed lookup is not "not an athlete": say so, so the app retries instead of locking them out.
+  if (roleErr) { res.status(503).json({ ok: false, error: 'Could not check your account just now. Try again.' }); return; }
   if (!roleRow || roleRow.role !== 'athlete' || !roleRow.athlete_id) {
     res.status(403).json({ ok: false, error: 'Not an athlete account.' });
     return;

@@ -19,8 +19,43 @@ import InstallPrompt from '../InstallPrompt';
  * URL. Valid session with role='athlete' → resolve + render the app;
  * no session → the PIN login screen.
  */
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Asks the server who this athlete is. Only a definite answer ends the sign-in: "not an athlete" (403) or
+ * "token rejected" (401). A dropped connection or a busy server is retried, then reported as offline.
+ */
+export async function fetchAthlete(accessToken) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt) await wait(attempt * 1500);
+    try {
+      const res = await fetch('/api/athlete-auth/me', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${accessToken}` },
+      });
+      if (res.status === 401) return { kind: 'signed-out' };
+      if (res.status === 403) return { kind: 'not-athlete' };
+      if (res.status >= 500 || res.status === 429) continue;
+      const json = await res.json();
+      if (!json.ok) return { kind: 'not-athlete' };
+      return {
+        kind: 'ok',
+        athlete: {
+          id: json.athlete.athlete_id,
+          name: json.athlete.name || 'Athlete',
+          photo: json.athlete.photo || null,
+          sport: json.athlete.sport || '',
+          wellnessToken: json.athlete.wellness_token || null,
+          progressMetrics: Array.isArray(json.athlete.progress_metrics) ? json.athlete.progress_metrics : [],
+        },
+      };
+    } catch (_) { /* offline or a bad reply: try again */ }
+  }
+  return { kind: 'offline' };
+}
+
 export default function AthleteStableEntry() {
-  const [status, setStatus]   = useState('loading'); // loading | needs-login | set-password | onboarding | ready | wrong-role
+  const [status, setStatus]   = useState('loading'); // loading | needs-login | set-password | onboarding | ready | wrong-role | offline
   const [athlete, setAthlete] = useState(null);
   const [username, setUsername] = useState('');
   const [notice, setNotice] = useState(null);
@@ -28,9 +63,11 @@ export default function AthleteStableEntry() {
   // the first-time guide. Saving a password fires Supabase's own "user updated" event, which
   // would otherwise whisk them straight into the app and skip the guide.
   const firstTimeFlow = useRef(false);
+  const readyFor = useRef(null);            // user id we're showing the app for
+  const [retrySession, setRetrySession] = useState(null);
 
   const resolve = useCallback(async (session) => {
-    if (!session) { setStatus('needs-login'); return; }
+    if (!session) { readyFor.current = null; setStatus('needs-login'); return; }
     // A coach-issued starting password only gets them as far as choosing their own.
     const meta = session.user?.user_metadata || {};
     if (meta.must_change_password) {
@@ -52,28 +89,22 @@ export default function AthleteStableEntry() {
       if (!installed) { setStatus('onboarding'); return; }
       firstTimeFlow.current = false;
     }
+    // Already in the app as this athlete: a token refresh or coming back to the tab changes nothing,
+    // and re-checking would swap their screen for an error if the network blipped at that moment.
+    if (readyFor.current === session.user.id) return;
     setNotice(null);
-    try {
-      const res = await fetch('/api/athlete-auth/me', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          Authorization: `Bearer ${session.access_token}`,
-        },
-      });
-      const json = await res.json();
-      if (!json.ok) throw new Error(json.error || 'Not an athlete account.');
-      setAthlete({
-        id: json.athlete.athlete_id,
-        name: json.athlete.name || 'Athlete',
-        photo: json.athlete.photo || null,
-        sport: json.athlete.sport || '',
-        wellnessToken: json.athlete.wellness_token || null,
-        progressMetrics: Array.isArray(json.athlete.progress_metrics) ? json.athlete.progress_metrics : [],
-      });
+    const me = await fetchAthlete(session.access_token);
+    if (me.kind === 'ok') {
+      readyFor.current = session.user.id;
+      setAthlete(me.athlete);
       setStatus('ready');
-    } catch (_) {
+    } else if (me.kind === 'not-athlete') {
       setStatus('wrong-role');
+    } else if (me.kind === 'signed-out') {
+      setStatus('needs-login');
+    } else {
+      setRetrySession(session);
+      setStatus('offline');
     }
   }, []);
 
@@ -104,6 +135,23 @@ export default function AthleteStableEntry() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-ink-50">
         <Loading />
+      </div>
+    );
+  }
+
+  if (status === 'offline') {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center px-4 bg-ink-50 text-center">
+        <p className="text-meta text-ink-500 max-w-xs">
+          Can't reach ProPath right now. You're still signed in — check your connection and try again.
+        </p>
+        <button
+          onClick={() => { setStatus('loading'); resolve(retrySession); }}
+          className="mt-4 text-meta font-semibold"
+          style={{ color: '#A58D69' }}
+        >
+          Try again
+        </button>
       </div>
     );
   }
