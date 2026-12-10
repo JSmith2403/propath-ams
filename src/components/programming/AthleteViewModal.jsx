@@ -1,16 +1,19 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Eye, X } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { usePlannedWeekDetail } from '../../hooks/usePlannedWeekDetail';
 import { addDaysISO, mondayOfISO } from '../../utils/blockHelpers';
 import SessionCard from '../athlete-app/SessionCard';
 
+const SessionLogger = lazy(() => import('../athlete-app/SessionLogger'));
+
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const at = (iso) => new Date(`${iso}T12:00:00`);
 
 /**
  * What the athlete's training screen shows, for a coach signed in as themselves. Uses the same data and
- * session card as the athlete app. View only: nothing here can start, log, move or change a session.
+ * session card as the athlete app. Look only until the coach switches on "Log as …"; then Start opens the athlete's
+ * own session logger, writing to the athlete's log (staff are allowed to; no sign-in as the athlete is involved).
  */
 export default function AthleteViewModal({ athlete, onClose }) {
   const todayISO = new Date().toLocaleDateString('en-CA');
@@ -20,6 +23,11 @@ export default function AthleteViewModal({ athlete, onClose }) {
 
   const { planned, loading, error } = usePlannedWeekDetail(athlete.id, days[0], days[6]);
 
+  const [logAs, setLogAs] = useState(false);
+  const [activeLogger, setActiveLogger] = useState(null);
+  const [logTick, setLogTick] = useState(0);   // bumps when a session is finished, to refresh the ticks
+  const firstName = (athlete.name || 'them').split(' ')[0];
+
   const [completedIds, setCompletedIds] = useState(() => new Set());
   useEffect(() => {
     if (!planned.length) { setCompletedIds(new Set()); return undefined; }
@@ -28,7 +36,7 @@ export default function AthleteViewModal({ athlete, onClose }) {
       .in('planned_session_id', planned.map(p => p.id)).not('completed_at', 'is', null)
       .then(({ data }) => { if (!cancelled) setCompletedIds(new Set((data || []).map(d => d.planned_session_id))); });
     return () => { cancelled = true; };
-  }, [planned]);
+  }, [planned, logTick]);
 
   const onDay = (iso) => planned.filter(p => p.planned_date === iso)
     .sort((a, b) => (a.session_order ?? 0) - (b.session_order ?? 0));
@@ -42,8 +50,12 @@ export default function AthleteViewModal({ athlete, onClose }) {
           <Eye size={16} className="text-gold-600 shrink-0" />
           <div className="flex-1 min-w-0">
             <p className="text-body font-bold text-ink-900 truncate">{athlete.name}</p>
-            <p className="text-micro uppercase font-bold text-ink-400">Athlete view · look only</p>
+            <p className="text-micro uppercase font-bold text-ink-400">{logAs ? `Logging as ${firstName}` : 'Athlete view · look only'}</p>
           </div>
+          <button onClick={() => setLogAs(!logAs)} aria-pressed={logAs}
+            className={`px-2.5 py-1.5 rounded-lg text-micro font-bold border ${logAs ? 'bg-gold-500 border-gold-500 text-white' : 'bg-white border-ink-200 text-ink-600'}`}>
+            {logAs ? 'Look only' : `Log as ${firstName}`}
+          </button>
           <button onClick={onClose} aria-label="Close" className="p-1.5 rounded hover:bg-ink-100"><X size={18} /></button>
         </div>
 
@@ -89,13 +101,26 @@ export default function AthleteViewModal({ athlete, onClose }) {
             <div className="space-y-3">
               {sessions.map((s, i) => (
                 // Keyed by day too, so a single session opens by itself as it does for the athlete.
-                <SessionCard key={`${selectedISO}-${s.id}`} session={s} index={i} readOnly
+                <SessionCard key={`${selectedISO}-${s.id}`} session={s} index={i} readOnly={!logAs} onStart={setActiveLogger}
                   defaultOpen={sessions.length === 1} isCompleted={completedIds.has(s.id)} />
               ))}
             </div>
           )}
         </div>
       </div>
+
+      {/* Its own wrapper: clicks in the logger must not reach the backdrop above, which closes this panel. */}
+      {activeLogger && (
+        <div onClick={(e) => e.stopPropagation()}>
+          <Suspense fallback={null}>
+            <SessionLogger
+              session={activeLogger}
+              athleteId={athlete.id}
+              onClose={(didFinish) => { setActiveLogger(null); if (didFinish) setLogTick((t) => t + 1); }}
+            />
+          </Suspense>
+        </div>
+      )}
     </div>
   );
 }
